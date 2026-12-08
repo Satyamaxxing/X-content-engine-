@@ -1,0 +1,10 @@
+**/**
+!src/**
+!src/appsscript.json
+tests/**
+docs/**
+*.md
+package.json
+LICENSE
+.gitignore
+.env*

@@ -1,0 +1,1225 @@
+/**
+ * X Content Engine — Main Entrypoints & Pipeline Orchestration
+ * Configure credentials and optional overrides via Apps Script Script Properties.
+ */
+
+const PIPELINE_CONFIG = {
+  MAX_AGE_DAYS: 7,
+  MAX_PER_SOURCE: 15,
+  FUTURE_CLOCK_SKEW_MS: 15 * 60 * 1000,
+  MAX_REDIRECT_CHECKS_PER_RUN: 5,
+  REDIRECT_WINDOW_MS: 48 * 60 * 60 * 1000,
+  BUFFER_API_URL: "https://api.buffer.com",
+  BUFFER_FREE_QUEUE_LIMIT: 10,
+  BUFFER_MAX_RETRIES: 3,
+  MAX_POST_CHARS: 280,
+  GEMINI_API_BASE: "https://generativelanguage.googleapis.com/v1beta/models/",
+  DEFAULT_GEMINI_MODEL: "gemini-4-hydrogen",
+  MAX_LOG_ROWS: 500,
+  MAX_IDEAS_PER_RUN: 5,
+  MAX_DRAFTS_PER_RUN: 5,
+  MAX_BUFFER_PUSH_PER_RUN: 5
+};
+
+const SCRIPT_PROP_KEYS = {
+  SPREADSHEET_ID: "SPREADSHEET_ID",
+  ACCOUNT_HANDLE: "ACCOUNT_HANDLE",
+  BUFFER_API_KEY: "BUFFER_API_KEY",
+  BUFFER_ORG_ID: "BUFFER_ORG_ID",
+  BUFFER_CHANNEL_ID: "BUFFER_CHANNEL_ID",
+  GEMINI_API_KEY: "GEMINI_API_KEY",
+  GEMINI_MODEL: "GEMINI_MODEL"
+};
+
+const SHEET_SCHEMAS = {
+  "Sources": [
+    "Source Name", "RSS Feed URL", "Category", "Enabled",
+    "Last Fetched At", "Last Fetch Status", "Items Found", "Last Error"
+  ],
+  "Research Inbox": [
+    "Headline", "Source", "Published Date", "Article URL",
+    "Category", "Collected At", "Feed Summary",
+    "Editorial Score", "Screening Status", "Screening Reason",
+    "Auto Screening Status", "Manual Override", "Idea Status"
+  ],
+  "Post Ideas": [
+    "Idea", "Category", "Angle", "Source Headline", "Source",
+    "URL", "Why it Matters", "Status", "Created At",
+    "Idea ID", "Canonical URL", "Generation Method"
+  ],
+  "Drafts": [
+    "Post Text", "Source URL", "Category", "Status", "Created At",
+    "Draft ID", "Idea ID", "Source Headline", "Angle",
+    "Char Count", "Style Check", "Approved At", "Notes"
+  ],
+  "Content Queue": [
+    "Post Text", "Scheduled Date", "Status", "Notes",
+    "Draft ID", "Source URL", "Category", "Buffer Post ID",
+    "Channel ID", "Retry Count", "Last Attempt At", "Last Error"
+  ],
+  "Posted": [
+    "Post Text", "Published Date", "Post URL",
+    "Buffer Post ID", "Draft ID", "Source URL", "Synced At"
+  ],
+  "Run Logs": [
+    "Timestamp", "Function", "Status", "Processed", "Skipped/Failed", "Details"
+  ]
+};
+
+/**
+ * Safely ensures all required tabs and non-breaking expanded headers exist.
+ * Preserves existing data and leaves Sheet1 untouched until approved.
+ */
+function setupAutomation() {
+  const ss = getSpreadsheet_();
+
+  Object.entries(SHEET_SCHEMAS).forEach(([name, headers]) => {
+    let sheet = ss.getSheetByName(name);
+    const isNew = !sheet;
+    if (!sheet) {
+      sheet = ss.insertSheet(name);
+    }
+    syncSheetHeaders_(sheet, headers);
+    if (isNew) {
+      sheet.autoResizeColumns(1, headers.length);
+    }
+  });
+
+  applySheetValidations_(ss);
+  logRun_("setupAutomation", "OK", Object.keys(SHEET_SCHEMAS).length, 0, "Verified/synced all tab schemas.");
+  Logger.log("X Content Automation setup completed.");
+}
+
+function applySheetValidations_(ss) {
+  const sourcesSheet = ss.getSheetByName("Sources");
+  if (sourcesSheet && sourcesSheet.getLastRow() >= 2) {
+    const enabledRule = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+    sourcesSheet.getRange(2, 4, sourcesSheet.getLastRow() - 1, 1).setDataValidation(enabledRule);
+  }
+
+  const inbox = ss.getSheetByName("Research Inbox");
+  if (inbox) {
+    const statusRule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(["Shortlist", "Manual Review", "Reject"], true)
+      .setAllowInvalid(true)
+      .build();
+    inbox.getRange(2, 9, Math.max(inbox.getLastRow() - 1, 100), 1).setDataValidation(statusRule);
+  }
+
+  const ideas = ss.getSheetByName("Post Ideas");
+  if (ideas) {
+    const ideaRule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(["New", "Needs Angle", "Approved", "Drafted", "Rejected", "Skipped"], true)
+      .setAllowInvalid(true)
+      .build();
+    ideas.getRange(2, 8, Math.max(ideas.getLastRow() - 1, 100), 1).setDataValidation(ideaRule);
+  }
+
+  const drafts = ss.getSheetByName("Drafts");
+  if (drafts) {
+    const draftRule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(["Pending Review", "Approved", "Queued", "Needs Edit", "Rejected"], true)
+      .setAllowInvalid(true)
+      .build();
+    drafts.getRange(2, 4, Math.max(drafts.getLastRow() - 1, 100), 1).setDataValidation(draftRule);
+  }
+}
+
+function addRSSSources() {
+  const sheet = getRequiredSheet_("Sources");
+  const sources = [
+    ["OpenAI", "https://openai.com/news/rss.xml", "AI", true],
+    ["Google AI", "https://blog.google/technology/ai/rss/", "AI", true],
+    ["GitHub Blog", "https://github.blog/feed/", "Developer Tools", true],
+    ["TechCrunch", "https://techcrunch.com/feed/", "Tech News", true],
+    ["Hacker News", "https://hnrss.org/frontpage", "Tech News", true]
+  ];
+
+  const existing = sheet.getLastRow();
+  if (existing > 1) {
+    Logger.log("Sources already exist. No duplicate rows added.");
+    return;
+  }
+
+  sheet.getRange(2, 1, sources.length, 4).setValues(sources);
+  Logger.log("RSS sources added successfully.");
+}
+
+/**
+ * Fetches enabled RSS/Atom feeds, enforces 7-day window on BOTH existing and new rows,
+ * deduplicates canonical URLs, caps 15/source, and preserves screening columns H:M per article.
+ */
+function fetchRSSFeeds(deps) {
+  return withScriptLock_("fetchRSSFeeds", function() {
+    const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
+    const nowMs = (deps && deps.nowMs) || Date.now();
+
+    const sourcesSheet = getRequiredSheet_("Sources");
+    const inbox = getRequiredSheet_("Research Inbox");
+
+    const sourcesHeaders = syncSheetHeaders_(sourcesSheet, SHEET_SCHEMAS["Sources"]);
+    const inboxHeaders = syncSheetHeaders_(inbox, SHEET_SCHEMAS["Research Inbox"]);
+    const inboxMap = getHeaderMap_(inbox).map;
+    const sourceMap = getHeaderMap_(sourcesSheet).map;
+
+    const cutoffMs = nowMs - PIPELINE_CONFIG.MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+    const maxFutureMs = nowMs + PIPELINE_CONFIG.FUTURE_CLOCK_SKEW_MS;
+
+    const existingData = readSheetRecords_(inbox);
+    const candidatesByUrl = new Map();
+    let droppedOldOrInvalid = 0;
+
+    // 1. Preserve existing inbox rows ONLY if valid and within the 7-day date window,
+    // retaining H:M screening/override/idea metadata with each article.
+    existingData.records.forEach(rec => {
+      const title = String(rec.get("Headline") || "").trim();
+      const source = String(rec.get("Source") || "").trim();
+      const rawUrl = String(rec.get("Article URL") || "").trim();
+      const pubDate = parseDateSafe_(rec.get("Published Date"));
+      const canonicalUrl = canonicalizeUrl_(rawUrl) || rawUrl;
+      const dedupKey = getUrlDedupKey_(canonicalUrl);
+
+      if (!title || !source || !dedupKey || !isWithinDateWindow_(pubDate, cutoffMs, maxFutureMs)) {
+        droppedOldOrInvalid++;
+        return;
+      }
+
+      const candidate = {
+        title: title,
+        source: source,
+        published: pubDate,
+        url: canonicalUrl,
+        dedupKey: dedupKey,
+        guidKey: "",
+        fromInbox: true,
+        seenInLiveFeed: false,
+        category: rec.get("Category") || "",
+        collected: parseDateSafe_(rec.get("Collected At")) || new Date(nowMs),
+        summary: String(rec.get("Feed Summary") || ""),
+        editorialScore: rec.get("Editorial Score"),
+        screeningStatus: String(rec.get("Screening Status") || ""),
+        screeningReason: String(rec.get("Screening Reason") || ""),
+        autoScreeningStatus: String(rec.get("Auto Screening Status") || ""),
+        manualOverride: rec.get("Manual Override") === true || String(rec.get("Manual Override") || "").toUpperCase() === "TRUE",
+        ideaStatus: String(rec.get("Idea Status") || "")
+      };
+
+      const existing = candidatesByUrl.get(dedupKey);
+      if (!existing || (candidate.manualOverride && !existing.manualOverride)) {
+        candidatesByUrl.set(dedupKey, candidate);
+      }
+    });
+
+    // 2. Fetch new articles from enabled RSS/Atom sources.
+    const sourceRecords = readSheetRecords_(sourcesSheet).records;
+    const candidatesByGuid = new Map();
+    let enabledSources = 0;
+    let failedSources = 0;
+    let fetchedNewCount = 0;
+
+    sourceRecords.forEach(sRec => {
+      const sourceName = String(sRec.get("Source Name") || "").trim();
+      const feedUrl = String(sRec.get("RSS Feed URL") || "").trim();
+      const category = String(sRec.get("Category") || "").trim();
+      const enabled = isEnabledFlag_(sRec.get("Enabled"));
+
+      if (!enabled || !feedUrl) return;
+      enabledSources++;
+
+      let itemsFound = 0;
+      let statusLabel = "OK";
+      let errorMsg = "";
+
+      try {
+        const response = fetchFn(feedUrl, {
+          muteHttpExceptions: true,
+          followRedirects: true,
+          headers: { "User-Agent": "X-Automations-RSS/1.0 (+GoogleAppsScript)" }
+        });
+
+        const code = response.getResponseCode();
+        if (code !== 200) {
+          failedSources++;
+          statusLabel = "HTTP " + code;
+          errorMsg = "Feed returned HTTP " + code;
+          Logger.log("Feed failed (" + statusLabel + "): " + sourceName);
+        } else {
+          const items = parseFeedXmlItems_(response.getContentText());
+          items.forEach(article => {
+            const cleanUrl = canonicalizeUrl_(article.link);
+            const dedupKey = getUrlDedupKey_(cleanUrl);
+            const published = parseDateSafe_(article.date);
+            const title = String(article.title || "").trim();
+            const guidKey = normalizeGuidKey_(sourceName, article.guid);
+
+            if (!title || !dedupKey || !isWithinDateWindow_(published, cutoffMs, maxFutureMs)) {
+              return;
+            }
+
+            itemsFound++;
+            const existing = candidatesByUrl.get(dedupKey);
+            if (existing) {
+              existing.seenInLiveFeed = true;
+              if (guidKey && !existing.guidKey) existing.guidKey = guidKey;
+              if (!existing.summary && article.summary) {
+                existing.summary = cleanFeedSummary(article.summary);
+              }
+              if (guidKey && !candidatesByGuid.has(guidKey)) {
+                candidatesByGuid.set(guidKey, existing);
+              }
+              return;
+            }
+
+            // Same-source stable GUID match (e.g. changed URL slug within same feed/run).
+            if (guidKey && candidatesByGuid.has(guidKey)) {
+              const prevByGuid = candidatesByGuid.get(guidKey);
+              const replacement = {
+                title: title,
+                source: sourceName,
+                published: published,
+                url: cleanUrl,
+                dedupKey: dedupKey,
+                guidKey: guidKey,
+                fromInbox: prevByGuid.fromInbox,
+                seenInLiveFeed: true,
+                category: category,
+                collected: prevByGuid.collected || new Date(nowMs),
+                summary: cleanFeedSummary(article.summary || ""),
+                editorialScore: "",
+                screeningStatus: "",
+                screeningReason: "",
+                autoScreeningStatus: "",
+                manualOverride: false,
+                ideaStatus: ""
+              };
+              mergeSupersededMetadata_(replacement, prevByGuid);
+              candidatesByUrl.delete(prevByGuid.dedupKey);
+              candidatesByUrl.set(dedupKey, replacement);
+              candidatesByGuid.set(guidKey, replacement);
+              return;
+            }
+
+            fetchedNewCount++;
+            const created = {
+              title: title,
+              source: sourceName,
+              published: published,
+              url: cleanUrl,
+              dedupKey: dedupKey,
+              guidKey: guidKey,
+              fromInbox: false,
+              seenInLiveFeed: true,
+              category: category,
+              collected: new Date(nowMs),
+              summary: cleanFeedSummary(article.summary || ""),
+              editorialScore: "",
+              screeningStatus: "",
+              screeningReason: "",
+              autoScreeningStatus: "",
+              manualOverride: false,
+              ideaStatus: ""
+            };
+            candidatesByUrl.set(dedupKey, created);
+            if (guidKey) candidatesByGuid.set(guidKey, created);
+          });
+          Logger.log("Processed: " + sourceName + " (" + itemsFound + " valid items)");
+        }
+      } catch (err) {
+        failedSources++;
+        statusLabel = "Error";
+        errorMsg = String(err.message || err).slice(0, 300);
+        Logger.log("Error in " + sourceName + ": " + errorMsg);
+      }
+
+      if (sourceMap["Last Fetched At"] !== undefined) {
+        sourcesSheet.getRange(sRec.rowNumber, sourceMap["Last Fetched At"] + 1).setValue(new Date(nowMs));
+        sourcesSheet.getRange(sRec.rowNumber, sourceMap["Last Fetch Status"] + 1).setValue(statusLabel);
+        sourcesSheet.getRange(sRec.rowNumber, sourceMap["Items Found"] + 1).setValue(itemsFound);
+        sourcesSheet.getRange(sRec.rowNumber, sourceMap["Last Error"] + 1).setValue(errorMsg);
+      }
+    });
+
+    // 2b. Narrow same-source redirect-aware dedup for slug changes (never merges by headline similarity alone).
+    const dedupStats = deduplicateSameSourceRedirects_(
+      candidatesByUrl,
+      fetchFn,
+      (deps && deps.maxRedirectChecks !== undefined) ? deps.maxRedirectChecks : PIPELINE_CONFIG.MAX_REDIRECT_CHECKS_PER_RUN
+    );
+
+    // 3. Sort newest first and cap MAX_PER_SOURCE, preserving full row width A:M.
+    const sortedArticles = Array.from(candidatesByUrl.values())
+      .sort((a, b) => b.published.getTime() - a.published.getTime());
+
+    const sourceCounts = {};
+    const finalRows = [];
+
+    sortedArticles.forEach(article => {
+      sourceCounts[article.source] = sourceCounts[article.source] || 0;
+      if (sourceCounts[article.source] >= PIPELINE_CONFIG.MAX_PER_SOURCE) return;
+
+      const row = new Array(inboxHeaders.length).fill("");
+      row[inboxMap["Headline"]] = article.title;
+      row[inboxMap["Source"]] = article.source;
+      row[inboxMap["Published Date"]] = article.published;
+      row[inboxMap["Article URL"]] = article.url;
+      row[inboxMap["Category"]] = article.category;
+      row[inboxMap["Collected At"]] = article.collected;
+      row[inboxMap["Feed Summary"]] = article.summary;
+      row[inboxMap["Editorial Score"]] = article.editorialScore;
+      row[inboxMap["Screening Status"]] = article.screeningStatus;
+      row[inboxMap["Screening Reason"]] = article.screeningReason;
+      row[inboxMap["Auto Screening Status"]] = article.autoScreeningStatus;
+      row[inboxMap["Manual Override"]] = article.manualOverride ? true : "";
+      row[inboxMap["Idea Status"]] = article.ideaStatus;
+
+      finalRows.push(row);
+      sourceCounts[article.source]++;
+    });
+
+    // 4. Write full matrix A:M atomically and clear any trailing stale rows across ALL columns.
+    const prevLastRow = inbox.getLastRow();
+    if (finalRows.length > 0) {
+      inbox.getRange(2, 1, finalRows.length, inboxHeaders.length).setValues(finalRows);
+    }
+    const clearStartRow = 2 + finalRows.length;
+    if (prevLastRow >= clearStartRow) {
+      inbox.getRange(clearStartRow, 1, prevLastRow - clearStartRow + 1, inboxHeaders.length).clearContent();
+    }
+
+    const summaryMsg =
+      "Final=" + finalRows.length +
+      ", New=" + fetchedNewCount +
+      ", PrunedOld/Invalid=" + droppedOldOrInvalid +
+      ", RedirectMerged=" + dedupStats.mergedCount +
+      ", FailedSources=" + failedSources + "/" + enabledSources;
+    logRun_("fetchRSSFeeds", failedSources > 0 ? "WARN" : "OK", finalRows.length, failedSources, summaryMsg);
+    Logger.log(summaryMsg);
+    return {
+      finalCount: finalRows.length,
+      newCount: fetchedNewCount,
+      pruned: droppedOldOrInvalid,
+      redirectMerged: dedupStats.mergedCount,
+      redirectChecks: dedupStats.checksUsed,
+      failedSources: failedSources
+    };
+  });
+}
+
+/**
+ * Narrowly scoped same-source redirect deduplication.
+ * Only checks preserved non-live inbox entries against same-source live feed items published
+ * within 48h when GUID matches OR headline Jaccard similarity >= 0.65.
+ * Never merges solely on headline similarity; requires GUID match or verified HTTP redirect.
+ */
+function deduplicateSameSourceRedirects_(candidatesByUrl, fetchFn, maxChecks) {
+  const all = Array.from(candidatesByUrl.values());
+  const staleInFeed = all.filter(c => c.fromInbox && !c.seenInLiveFeed);
+  const liveInFeed = all.filter(c => c.seenInLiveFeed);
+
+  if (staleInFeed.length === 0 || liveInFeed.length === 0) {
+    return { mergedCount: 0, checksUsed: 0 };
+  }
+
+  const redirectCache = {};
+  let checksUsed = 0;
+  let mergedCount = 0;
+
+  for (let i = 0; i < staleInFeed.length; i++) {
+    const oldCand = staleInFeed[i];
+    if (!candidatesByUrl.has(oldCand.dedupKey)) continue;
+
+    for (let j = 0; j < liveInFeed.length; j++) {
+      const liveCand = liveInFeed[j];
+      if (oldCand.dedupKey === liveCand.dedupKey) continue;
+      if (oldCand.source !== liveCand.source) continue;
+
+      const timeDiff = Math.abs(oldCand.published.getTime() - liveCand.published.getTime());
+      if (timeDiff > PIPELINE_CONFIG.REDIRECT_WINDOW_MS) continue;
+
+      if (oldCand.guidKey && liveCand.guidKey && oldCand.guidKey === liveCand.guidKey) {
+        mergeSupersededMetadata_(liveCand, oldCand);
+        candidatesByUrl.delete(oldCand.dedupKey);
+        mergedCount++;
+        break;
+      }
+
+      if (headlineJaccardSimilarity_(oldCand.title, liveCand.title) < 0.65) continue;
+
+      if (redirectCache[oldCand.dedupKey] === undefined) {
+        if (checksUsed >= maxChecks) break;
+        checksUsed++;
+        redirectCache[oldCand.dedupKey] = resolveFinalRedirectDedupKey_(oldCand.url, fetchFn, 2);
+      }
+
+      const redir = redirectCache[oldCand.dedupKey];
+      if (redir && redir.redirected && redir.targetDedupKey === liveCand.dedupKey) {
+        mergeSupersededMetadata_(liveCand, oldCand);
+        candidatesByUrl.delete(oldCand.dedupKey);
+        mergedCount++;
+        break;
+      }
+    }
+  }
+
+  return { mergedCount: mergedCount, checksUsed: checksUsed };
+}
+
+/**
+ * Preserved as-is per user instruction ("leaving the summary feature alone for now").
+ */
+function cleanFeedSummary(summary) {
+  if (!summary) return "";
+
+  return String(summary)
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(
+      /(?:Article URL|Comments URL|Points|# Comments):\s*.*?(?=(?:Article URL|Comments URL|Points|# Comments):|$)/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 1200);
+}
+
+/**
+ * Screens Research Inbox rows using calibrated headline-only scoring.
+ * Preserves manual human status overrides unless options.forceRescreen === true.
+ */
+function screenResearchArticles(options) {
+  return withScriptLock_("screenResearchArticles", function() {
+    const forceRescreen = !!(options && options.forceRescreen);
+    const sheet = getRequiredSheet_("Research Inbox");
+    syncSheetHeaders_(sheet, SHEET_SCHEMAS["Research Inbox"]);
+
+    const { headers, map, records } = readSheetRecords_(sheet);
+    if (records.length === 0) {
+      logRun_("screenResearchArticles", "OK", 0, 0, "Research Inbox is empty; nothing to screen.");
+      Logger.log("Research Inbox is empty.");
+      return { screened: 0, preservedOverrides: 0 };
+    }
+
+    let screenedCount = 0;
+    let preservedOverrides = 0;
+
+    const updatedMatrix = records.map(rec => {
+      const row = rec.raw.slice();
+      while (row.length < headers.length) row.push("");
+
+      const headline = String(rec.get("Headline") || "");
+      const url = String(rec.get("Article URL") || "");
+      const summary = String(rec.get("Feed Summary") || "");
+      const currentStatus = String(rec.get("Screening Status") || "").trim();
+      const autoStatus = String(rec.get("Auto Screening Status") || "").trim();
+      const explicitOverride = rec.get("Manual Override") === true || String(rec.get("Manual Override") || "").toUpperCase() === "TRUE";
+
+      const isHumanEdited =
+        !forceRescreen &&
+        (explicitOverride || (autoStatus !== "" && currentStatus !== "" && currentStatus !== autoStatus));
+
+      if (isHumanEdited) {
+        row[map["Manual Override"]] = true;
+        preservedOverrides++;
+        return row;
+      }
+
+      const evalResult = evaluateArticleEditorial_(headline, url, summary);
+      row[map["Editorial Score"]] = evalResult.score;
+      row[map["Screening Status"]] = evalResult.status;
+      row[map["Screening Reason"]] = evalResult.reason;
+      row[map["Auto Screening Status"]] = evalResult.status;
+      if (forceRescreen) {
+        row[map["Manual Override"]] = "";
+      }
+
+      screenedCount++;
+      return row;
+    });
+
+    sheet.getRange(2, 1, updatedMatrix.length, headers.length).setValues(updatedMatrix);
+    const msg = "Screened=" + screenedCount + ", PreservedManualOverrides=" + preservedOverrides;
+    logRun_("screenResearchArticles", "OK", screenedCount, preservedOverrides, msg);
+    Logger.log(msg);
+    return { screened: screenedCount, preservedOverrides: preservedOverrides };
+  });
+}
+
+/**
+ * Phase 4: Generates Post Ideas from Shortlist Research Inbox rows not yet processed.
+ * Uses zero-cost Gemini Free Tier if GEMINI_API_KEY is configured; otherwise writes
+ * transparent "Needs Angle" manual scaffolds without fabricating AI output.
+ */
+function generatePostIdeas(deps) {
+  return withScriptLock_("generatePostIdeas", function() {
+    const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
+    const inbox = getRequiredSheet_("Research Inbox");
+    const ideasSheet = getRequiredSheet_("Post Ideas");
+    const draftsSheet = getRequiredSheet_("Drafts");
+    const queueSheet = getRequiredSheet_("Content Queue");
+    const postedSheet = getRequiredSheet_("Posted");
+
+    syncSheetHeaders_(inbox, SHEET_SCHEMAS["Research Inbox"]);
+    syncSheetHeaders_(ideasSheet, SHEET_SCHEMAS["Post Ideas"]);
+
+    const inboxData = readSheetRecords_(inbox);
+    if (inboxData.records.length === 0) {
+      logRun_("generatePostIdeas", "OK", 0, 0, "Research Inbox is empty.");
+      return { generated: 0, skipped: 0 };
+    }
+
+    // Build cross-pipeline canonical URL dedup set.
+    const seenUrls = {};
+    [ideasSheet, draftsSheet, queueSheet, postedSheet].forEach(sh => {
+      const data = readSheetRecords_(sh);
+      data.records.forEach(r => {
+        const key = getUrlDedupKey_(r.get("Canonical URL") || r.get("URL") || r.get("Source URL"));
+        if (key) seenUrls[key] = true;
+      });
+    });
+
+    const shortlist = inboxData.records.filter(r => {
+      const status = String(r.get("Screening Status") || "").trim();
+      const ideaStatus = String(r.get("Idea Status") || "").trim();
+      return status === "Shortlist" && !ideaStatus;
+    });
+
+    if (shortlist.length === 0) {
+      logRun_("generatePostIdeas", "OK", 0, 0, "No un-processed Shortlist articles.");
+      return { generated: 0, skipped: 0 };
+    }
+
+    const hasGeminiKey = !!(
+      (deps && deps.apiKey) ||
+      PropertiesService.getScriptProperties().getProperty(SCRIPT_PROP_KEYS.GEMINI_API_KEY)
+    );
+    let generated = 0;
+    let skipped = 0;
+
+    for (let i = 0; i < shortlist.length && generated < PIPELINE_CONFIG.MAX_IDEAS_PER_RUN; i++) {
+      const rec = shortlist[i];
+      const headline = String(rec.get("Headline") || "").trim();
+      const source = String(rec.get("Source") || "").trim();
+      const url = canonicalizeUrl_(rec.get("Article URL")) || String(rec.get("Article URL") || "").trim();
+      const dedupKey = getUrlDedupKey_(url);
+      const category = String(rec.get("Category") || "").trim();
+
+      if (!dedupKey || seenUrls[dedupKey]) {
+        setRecordCell_(inbox, inboxData.map, rec.rowNumber, "Idea Status", "Duplicate Skipped");
+        skipped++;
+        continue;
+      }
+
+      if (!hasGeminiKey) {
+        const ideaId = "IDEA-" + simpleHash_(dedupKey).toUpperCase();
+        appendRecordObject_(ideasSheet, {
+          "Idea": "[Manual Angle Needed] " + headline,
+          "Category": category,
+          "Angle": "Add technical take or builder lesson",
+          "Source Headline": headline,
+          "Source": source,
+          "URL": url,
+          "Why it Matters": rec.get("Screening Reason") || "",
+          "Status": "Needs Angle",
+          "Created At": new Date(),
+          "Idea ID": ideaId,
+          "Canonical URL": dedupKey,
+          "Generation Method": "Manual Scaffold (No GEMINI_API_KEY)"
+        });
+        setRecordCell_(inbox, inboxData.map, rec.rowNumber, "Idea Status", "Scaffolded (No AI Key)");
+        seenUrls[dedupKey] = true;
+        generated++;
+        continue;
+      }
+
+      const accountLabel = getConfiguredAccountHandle_();
+      const systemPrompt =
+        "You are an editorial strategist for " + accountLabel + " (a technical software developer building in public). " +
+        "Evaluate the news headline and decide if it supports a genuinely worthwhile technical post. " +
+        "Return strict JSON: {\"keep\": boolean, \"idea\": string, \"angle\": string, \"whyItMatters\": string}. " +
+        "Angle should be one of: Technical Take, Security Lesson, Industry Shift, Builder Reality Check, Skeptical Observation. " +
+        "If generic or lacking substance, set keep=false.";
+      const userPrompt = "Headline: " + headline + "\nSource: " + source + "\nCategory: " + category + "\nURL: " + url;
+
+      const aiRes = callGeminiFreeTier_(userPrompt, systemPrompt, deps || fetchFn);
+      if (!aiRes.ok) {
+        logRun_("generatePostIdeas", "WARN", generated, skipped + 1, aiRes.error);
+        if (aiRes.rateLimited) break;
+        skipped++;
+        continue;
+      }
+
+      const out = aiRes.json || {};
+      if (out.keep === false || !out.idea) {
+        setRecordCell_(inbox, inboxData.map, rec.rowNumber, "Idea Status", "Filtered by Idea Gate");
+        skipped++;
+        continue;
+      }
+
+      const ideaId = "IDEA-" + simpleHash_(dedupKey).toUpperCase();
+      appendRecordObject_(ideasSheet, {
+        "Idea": String(out.idea).trim(),
+        "Category": category,
+        "Angle": String(out.angle || "Technical Take").trim(),
+        "Source Headline": headline,
+        "Source": source,
+        "URL": url,
+        "Why it Matters": String(out.whyItMatters || "").trim(),
+        "Status": "New",
+        "Created At": new Date(),
+        "Idea ID": ideaId,
+        "Canonical URL": dedupKey,
+        "Generation Method": "Gemini Free Tier"
+      });
+      setRecordCell_(inbox, inboxData.map, rec.rowNumber, "Idea Status", "Generated");
+      seenUrls[dedupKey] = true;
+      generated++;
+    }
+
+    logRun_("generatePostIdeas", "OK", generated, skipped, "Ideas generated=" + generated + ", skipped=" + skipped);
+    return { generated: generated, skipped: skipped };
+  });
+}
+
+/**
+ * Phase 5: Generates Drafts in a concise, human developer voice from Approved Post Ideas.
+ * Never auto-approves drafts; always sets Status = "Pending Review" (or "Needs Edit" on style fail).
+ */
+function generateDrafts(deps) {
+  return withScriptLock_("generateDrafts", function() {
+    const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
+    const ideasSheet = getRequiredSheet_("Post Ideas");
+    const draftsSheet = getRequiredSheet_("Drafts");
+    const queueSheet = getRequiredSheet_("Content Queue");
+    const postedSheet = getRequiredSheet_("Posted");
+
+    syncSheetHeaders_(ideasSheet, SHEET_SCHEMAS["Post Ideas"]);
+    syncSheetHeaders_(draftsSheet, SHEET_SCHEMAS["Drafts"]);
+
+    const hasGeminiKey = !!(
+      (deps && deps.apiKey) ||
+      PropertiesService.getScriptProperties().getProperty(SCRIPT_PROP_KEYS.GEMINI_API_KEY)
+    );
+    if (!hasGeminiKey) {
+      const msg = "GEMINI_API_KEY not configured in Script Properties; skipping AI draft generation.";
+      logRun_("generateDrafts", "SKIPPED", 0, 0, msg);
+      return { generated: 0, failedValidation: 0, reason: "NO_GEMINI_KEY" };
+    }
+
+    const ideasData = readSheetRecords_(ideasSheet);
+    const approvedIdeas = ideasData.records.filter(r => String(r.get("Status") || "").trim() === "Approved");
+    if (approvedIdeas.length === 0) {
+      logRun_("generateDrafts", "OK", 0, 0, "No Approved Post Ideas to draft.");
+      return { generated: 0, failedValidation: 0 };
+    }
+
+    const existingIdeaIds = {};
+    const existingUrls = {};
+    [draftsSheet, queueSheet, postedSheet].forEach(sh => {
+      readSheetRecords_(sh).records.forEach(r => {
+        const iid = String(r.get("Idea ID") || "").trim();
+        if (iid) existingIdeaIds[iid] = true;
+        const uKey = getUrlDedupKey_(r.get("Source URL"));
+        if (uKey) existingUrls[uKey] = true;
+      });
+    });
+
+    let generated = 0;
+    let failedValidation = 0;
+
+    for (let i = 0; i < approvedIdeas.length && generated < PIPELINE_CONFIG.MAX_DRAFTS_PER_RUN; i++) {
+      const ideaRec = approvedIdeas[i];
+      const ideaText = String(ideaRec.get("Idea") || "").trim();
+      const category = String(ideaRec.get("Category") || "").trim();
+      const angle = String(ideaRec.get("Angle") || "").trim();
+      const headline = String(ideaRec.get("Source Headline") || "").trim();
+      const url = canonicalizeUrl_(ideaRec.get("URL")) || String(ideaRec.get("URL") || "").trim();
+      const uKey = getUrlDedupKey_(url);
+      const ideaId = String(ideaRec.get("Idea ID") || ("IDEA-" + simpleHash_(uKey || ideaText).toUpperCase())).trim();
+
+      if (existingIdeaIds[ideaId] || (uKey && existingUrls[uKey])) {
+        setRecordCell_(ideasSheet, ideasData.map, ideaRec.rowNumber, "Status", "Drafted");
+        continue;
+      }
+
+      const accountLabel = getConfiguredAccountHandle_();
+      const systemPrompt =
+        "Write one X post for " + accountLabel + " (developer building in public). " +
+        "Voice: concise, natural, technically informed, confident, occasionally witty or dryly sarcastic, human and NOT corporate. " +
+        "Hard rules: STRICTLY under 270 characters, ZERO hashtags, ZERO corporate buzzwords or filler, ZERO motivational cliches, " +
+        "do NOT fabricate opinions or facts beyond the provided headline/idea. " +
+        "Return strict JSON: {\"postText\": string}.";
+      const basePrompt =
+        "Idea: " + ideaText +
+        "\nAngle: " + angle +
+        "\nHeadline: " + headline +
+        "\nWhy it matters: " + String(ideaRec.get("Why it Matters") || "") +
+        "\nOptional link if helpful (only include if natural and fits < 270 chars): " + url;
+
+      let aiRes = callGeminiFreeTier_(basePrompt, systemPrompt, deps || fetchFn);
+      if (!aiRes.ok) {
+        logRun_("generateDrafts", "WARN", generated, failedValidation + 1, aiRes.error);
+        if (aiRes.rateLimited) break;
+        failedValidation++;
+        continue;
+      }
+
+      let candidateText = String((aiRes.json && aiRes.json.postText) || "").trim();
+      let check = validateDraftStyle_(candidateText);
+
+      // One corrective retry if style validation failed.
+      if (!check.valid) {
+        const retryPrompt = basePrompt + "\nPrevious draft failed checks (" + check.label + "). Rewrite strictly under 270 chars with zero hashtags and zero filler.";
+        const retryRes = callGeminiFreeTier_(retryPrompt, systemPrompt, deps || fetchFn);
+        if (retryRes.ok && retryRes.json && retryRes.json.postText) {
+          candidateText = String(retryRes.json.postText).trim();
+          check = validateDraftStyle_(candidateText);
+        }
+      }
+
+      const draftId = "DRF-" + simpleHash_(ideaId + "|" + candidateText).toUpperCase();
+      appendRecordObject_(draftsSheet, {
+        "Post Text": candidateText,
+        "Source URL": url,
+        "Category": category,
+        "Status": check.valid ? "Pending Review" : "Needs Edit",
+        "Created At": new Date(),
+        "Draft ID": draftId,
+        "Idea ID": ideaId,
+        "Source Headline": headline,
+        "Angle": angle,
+        "Char Count": check.charCount,
+        "Style Check": check.label,
+        "Approved At": "",
+        "Notes": check.valid ? "Ready for human review" : check.label
+      });
+
+      setRecordCell_(ideasSheet, ideasData.map, ideaRec.rowNumber, "Status", "Drafted");
+      existingIdeaIds[ideaId] = true;
+      if (uKey) existingUrls[uKey] = true;
+      if (check.valid) generated++;
+      else failedValidation++;
+    }
+
+    logRun_("generateDrafts", "OK", generated, failedValidation, "Drafts created=" + generated + ", needsEdit=" + failedValidation);
+    return { generated: generated, failedValidation: failedValidation };
+  });
+}
+
+/**
+ * Phase 6: Strictly moves ONLY explicitly Approved + style-valid Drafts into Content Queue.
+ */
+function queueApprovedDrafts() {
+  return withScriptLock_("queueApprovedDrafts", function() {
+    const draftsSheet = getRequiredSheet_("Drafts");
+    const queueSheet = getRequiredSheet_("Content Queue");
+    const postedSheet = getRequiredSheet_("Posted");
+
+    syncSheetHeaders_(draftsSheet, SHEET_SCHEMAS["Drafts"]);
+    syncSheetHeaders_(queueSheet, SHEET_SCHEMAS["Content Queue"]);
+
+    const draftsData = readSheetRecords_(draftsSheet);
+    if (draftsData.records.length === 0) {
+      logRun_("queueApprovedDrafts", "OK", 0, 0, "Drafts sheet is empty.");
+      return { queued: 0, blocked: 0 };
+    }
+
+    const seenDraftIds = {};
+    const seenTextHashes = {};
+    [queueSheet, postedSheet].forEach(sh => {
+      readSheetRecords_(sh).records.forEach(r => {
+        const did = String(r.get("Draft ID") || "").trim();
+        if (did) seenDraftIds[did] = true;
+        const normText = normalizeTextForHash_(r.get("Post Text"));
+        if (normText) seenTextHashes[simpleHash_(normText)] = true;
+      });
+    });
+
+    let queued = 0;
+    let blocked = 0;
+
+    draftsData.records.forEach(rec => {
+      const status = String(rec.get("Status") || "").trim();
+      if (status.toLowerCase() !== "approved") {
+        return; // Strictly ignore Pending Review, Needs Edit, Rejected, Queued, etc.
+      }
+
+      const postText = String(rec.get("Post Text") || "").trim();
+      const sourceUrl = String(rec.get("Source URL") || "").trim();
+      const category = String(rec.get("Category") || "").trim();
+      const draftId = String(rec.get("Draft ID") || ("DRF-" + simpleHash_(postText + "|" + sourceUrl).toUpperCase())).trim();
+      const textHash = simpleHash_(normalizeTextForHash_(postText));
+
+      const check = validateDraftStyle_(postText);
+      setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Char Count", check.charCount);
+      setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Style Check", check.label);
+
+      if (!check.valid) {
+        setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Status", "Needs Edit");
+        setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Notes", "Blocked from queue: " + check.label);
+        blocked++;
+        return;
+      }
+
+      if (seenDraftIds[draftId] || seenTextHashes[textHash]) {
+        setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Status", "Queued");
+        setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Notes", "Duplicate prevented (already queued or posted)");
+        blocked++;
+        return;
+      }
+
+      appendRecordObject_(queueSheet, {
+        "Post Text": postText,
+        "Scheduled Date": "",
+        "Status": "Ready to Queue",
+        "Notes": "Queued from Drafts (" + draftId + ")",
+        "Draft ID": draftId,
+        "Source URL": sourceUrl,
+        "Category": category,
+        "Buffer Post ID": "",
+        "Channel ID": "",
+        "Retry Count": 0,
+        "Last Attempt At": "",
+        "Last Error": ""
+      });
+
+      setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Draft ID", draftId);
+      setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Status", "Queued");
+      if (!rec.get("Approved At")) {
+        setRecordCell_(draftsSheet, draftsData.map, rec.rowNumber, "Approved At", new Date());
+      }
+      seenDraftIds[draftId] = true;
+      seenTextHashes[textHash] = true;
+      queued++;
+    });
+
+    logRun_("queueApprovedDrafts", "OK", queued, blocked, "Queued=" + queued + ", blocked/dup=" + blocked);
+    return { queued: queued, blocked: blocked };
+  });
+}
+
+/**
+ * Helper to discover and cache Buffer Organization ID and X Channel ID.
+ */
+function discoverBufferChannels(deps) {
+  const ctx = getOrDiscoverBufferContext_(deps);
+  if (!ctx.ok) {
+    logRun_("discoverBufferChannels", "ERROR", 0, 1, ctx.error);
+    throw new Error(ctx.error);
+  }
+  logRun_("discoverBufferChannels", "OK", 1, 0, "Org=" + ctx.orgId + ", Channel=" + ctx.channelId + " (" + (ctx.channelName || "X") + ")");
+  return ctx;
+}
+
+/**
+ * Phase 7: Pushes Ready posts from Content Queue to Buffer GraphQL API.
+ * Enforces Free plan 10-post queue limit, duplicate prevention, and safe retries.
+ */
+function pushApprovedQueueToBuffer(deps) {
+  return withScriptLock_("pushApprovedQueueToBuffer", function() {
+    const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
+    const queueSheet = getRequiredSheet_("Content Queue");
+    const postedSheet = getRequiredSheet_("Posted");
+    syncSheetHeaders_(queueSheet, SHEET_SCHEMAS["Content Queue"]);
+    syncSheetHeaders_(postedSheet, SHEET_SCHEMAS["Posted"]);
+
+    const queueData = readSheetRecords_(queueSheet);
+    const eligibleStatuses = {
+      "Ready to Queue": true,
+      "Retry Pending": true,
+      "Queue Full Deferred": true
+    };
+    const pendingRows = queueData.records.filter(r => eligibleStatuses[String(r.get("Status") || "").trim()]);
+
+    if (pendingRows.length === 0) {
+      logRun_("pushApprovedQueueToBuffer", "OK", 0, 0, "No Content Queue rows pending Buffer submission.");
+      return { pushed: 0, deferred: 0, failed: 0 };
+    }
+
+    const ctx = getOrDiscoverBufferContext_(deps);
+    if (!ctx.ok) {
+      logRun_("pushApprovedQueueToBuffer", "ERROR", 0, pendingRows.length, ctx.error);
+      return { pushed: 0, deferred: 0, failed: pendingRows.length, error: ctx.error };
+    }
+
+    const snapshot = fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
+    if (!snapshot.ok) {
+      logRun_("pushApprovedQueueToBuffer", "ERROR", 0, pendingRows.length, snapshot.error);
+      return { pushed: 0, deferred: 0, failed: pendingRows.length, error: snapshot.error };
+    }
+
+    if (snapshot.channel && snapshot.channel.isQueuePaused) {
+      logRun_("pushApprovedQueueToBuffer", "WARN", 0, pendingRows.length, "Buffer channel queue is paused; deferred.");
+      return { pushed: 0, deferred: pendingRows.length, failed: 0, paused: true };
+    }
+
+    let availableSlots = PIPELINE_CONFIG.BUFFER_FREE_QUEUE_LIMIT - snapshot.scheduledPosts.length;
+    if (availableSlots <= 0) {
+      pendingRows.forEach(r => {
+        setRecordCell_(queueSheet, queueData.map, r.rowNumber, "Status", "Queue Full Deferred");
+        setRecordCell_(queueSheet, queueData.map, r.rowNumber, "Notes", "Buffer queue at " + snapshot.scheduledPosts.length + "/10 Free cap");
+      });
+      logRun_("pushApprovedQueueToBuffer", "WARN", 0, pendingRows.length, "Buffer queue full (" + snapshot.scheduledPosts.length + "/10); deferred.");
+      return { pushed: 0, deferred: pendingRows.length, failed: 0 };
+    }
+
+    // Defense in depth: verify Draft ID wasn't reverted to unapproved/rejected in Drafts sheet.
+    const draftsSheet = getRequiredSheet_("Drafts");
+    const draftStatusById = {};
+    readSheetRecords_(draftsSheet).records.forEach(r => {
+      const did = String(r.get("Draft ID") || "").trim();
+      if (did) draftStatusById[did] = String(r.get("Status") || "").trim();
+    });
+
+    const knownTextHashes = {};
+    snapshot.allPosts.forEach(p => {
+      const norm = normalizeTextForHash_(p.text);
+      if (norm) knownTextHashes[simpleHash_(norm)] = true;
+    });
+    readSheetRecords_(postedSheet).records.forEach(r => {
+      const norm = normalizeTextForHash_(r.get("Post Text"));
+      if (norm) knownTextHashes[simpleHash_(norm)] = true;
+    });
+
+    let pushed = 0;
+    let deferred = 0;
+    let failed = 0;
+
+    for (let i = 0; i < pendingRows.length && pushed < PIPELINE_CONFIG.MAX_BUFFER_PUSH_PER_RUN; i++) {
+      const rec = pendingRows[i];
+      const text = String(rec.get("Post Text") || "").trim();
+      const draftId = String(rec.get("Draft ID") || "").trim();
+      const existingBufferId = String(rec.get("Buffer Post ID") || "").trim();
+      const retryCount = Number(rec.get("Retry Count") || 0);
+
+      if (existingBufferId) {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Queued in Buffer");
+        continue;
+      }
+
+      if (draftId && draftStatusById[draftId] && draftStatusById[draftId] !== "Queued" && draftStatusById[draftId] !== "Approved") {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Blocked");
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Error", "Source draft status is " + draftStatusById[draftId]);
+        failed++;
+        continue;
+      }
+
+      const check = validateDraftStyle_(text);
+      if (!check.valid) {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Failed");
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Error", "Validation failed: " + check.label);
+        failed++;
+        continue;
+      }
+
+      const textHash = simpleHash_(normalizeTextForHash_(text));
+      if (knownTextHashes[textHash]) {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Duplicate Blocked");
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Notes", "Identical text already in Buffer or Posted");
+        deferred++;
+        continue;
+      }
+
+      if (availableSlots <= 0) {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Queue Full Deferred");
+        deferred++;
+        continue;
+      }
+
+      const createRes = createBufferQueuePost_(ctx.channelId, text, deps);
+      setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Attempt At", new Date());
+
+      if (createRes.ok) {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Buffer Post ID", createRes.post.id);
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Channel ID", ctx.channelId);
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Queued in Buffer");
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Error", "");
+        if (createRes.post.dueAt) {
+          setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Scheduled Date", new Date(createRes.post.dueAt));
+        }
+        knownTextHashes[textHash] = true;
+        availableSlots--;
+        pushed++;
+      } else if (createRes.queueFull) {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Queue Full Deferred");
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Error", createRes.error);
+        availableSlots = 0;
+        deferred++;
+      } else if (createRes.authError) {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Retry Pending");
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Error", createRes.error);
+        failed++;
+        break;
+      } else {
+        const nextRetry = retryCount + 1;
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Retry Count", nextRetry);
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Error", createRes.error);
+        const nextStatus = (createRes.transient && nextRetry < PIPELINE_CONFIG.BUFFER_MAX_RETRIES) ? "Retry Pending" : "Failed";
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", nextStatus);
+        failed++;
+      }
+    }
+
+    logRun_("pushApprovedQueueToBuffer", failed > 0 ? "WARN" : "OK", pushed, deferred + failed, "Pushed=" + pushed + ", deferred=" + deferred + ", failed=" + failed);
+    return { pushed: pushed, deferred: deferred, failed: failed };
+  });
+}
+
+/**
+ * Phase 7: Reconciles Queued in Buffer posts with Buffer sent/error statuses and appends to Posted.
+ */
+function syncBufferStatuses(deps) {
+  return withScriptLock_("syncBufferStatuses", function() {
+    const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
+    const queueSheet = getRequiredSheet_("Content Queue");
+    const postedSheet = getRequiredSheet_("Posted");
+    syncSheetHeaders_(queueSheet, SHEET_SCHEMAS["Content Queue"]);
+    syncSheetHeaders_(postedSheet, SHEET_SCHEMAS["Posted"]);
+
+    const queueData = readSheetRecords_(queueSheet);
+    const queuedRows = queueData.records.filter(r => {
+      const st = String(r.get("Status") || "").trim();
+      const bid = String(r.get("Buffer Post ID") || "").trim();
+      return st === "Queued in Buffer" && bid !== "";
+    });
+
+    if (queuedRows.length === 0) {
+      logRun_("syncBufferStatuses", "OK", 0, 0, "No Queued in Buffer rows to sync.");
+      return { published: 0, errors: 0 };
+    }
+
+    const ctx = getOrDiscoverBufferContext_(deps);
+    if (!ctx.ok) {
+      logRun_("syncBufferStatuses", "ERROR", 0, queuedRows.length, ctx.error);
+      return { published: 0, errors: queuedRows.length, error: ctx.error };
+    }
+
+    const snapshot = fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
+    if (!snapshot.ok) {
+      logRun_("syncBufferStatuses", "ERROR", 0, queuedRows.length, snapshot.error);
+      return { published: 0, errors: queuedRows.length, error: snapshot.error };
+    }
+
+    const bufferById = {};
+    snapshot.allPosts.forEach(p => {
+      bufferById[p.id] = p;
+    });
+
+    const postedIds = {};
+    readSheetRecords_(postedSheet).records.forEach(r => {
+      const pid = String(r.get("Buffer Post ID") || "").trim();
+      if (pid) postedIds[pid] = true;
+    });
+
+    let published = 0;
+    let errors = 0;
+
+    queuedRows.forEach(rec => {
+      const bid = String(rec.get("Buffer Post ID") || "").trim();
+      const post = bufferById[bid];
+      if (!post) return;
+
+      if (post.status === "sent") {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Published");
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Notes", "Synced from Buffer as sent");
+        if (!postedIds[bid]) {
+          appendRecordObject_(postedSheet, {
+            "Post Text": post.text || rec.get("Post Text"),
+            "Published Date": post.sentAt ? new Date(post.sentAt) : new Date(),
+            "Post URL": post.externalLink || "",
+            "Buffer Post ID": bid,
+            "Draft ID": rec.get("Draft ID") || "",
+            "Source URL": rec.get("Source URL") || "",
+            "Synced At": new Date()
+          });
+          postedIds[bid] = true;
+        }
+        published++;
+      } else if (post.status === "error") {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Status", "Buffer Publish Error");
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Error", "Buffer reported post error status.");
+        errors++;
+      } else if (post.status === "scheduled" && post.dueAt) {
+        setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Scheduled Date", new Date(post.dueAt));
+      }
+    });
+
+    logRun_("syncBufferStatuses", errors > 0 ? "WARN" : "OK", published, errors, "Published=" + published + ", bufferErrors=" + errors);
+    return { published: published, errors: errors };
+  });
+}
+
+function runResearchAndScreen() {
+  fetchRSSFeeds();
+  screenResearchArticles();
+}
+
+function runIdeaAndDraftCycle() {
+  generatePostIdeas();
+  generateDrafts();
+}
+
+function runBufferQueueAndSync() {
+  queueApprovedDrafts();
+  syncBufferStatuses();
+  pushApprovedQueueToBuffer();
+}
+
+function installTriggers() {
+  removeAutomationTriggers();
+  ScriptApp.newTrigger("runResearchAndScreen").timeBased().everyHours(6).create();
+  ScriptApp.newTrigger("runBufferQueueAndSync").timeBased().everyHours(4).create();
+  logRun_("installTriggers", "OK", 2, 0, "Installed 6h research+screen and 4h buffer queue/sync triggers.");
+}
+
+function removeAutomationTriggers() {
+  const managed = {
+    runResearchAndScreen: true,
+    runIdeaAndDraftCycle: true,
+    runBufferQueueAndSync: true,
+    fetchRSSFeeds: true,
+    screenResearchArticles: true
+  };
+  let removed = 0;
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (managed[t.getHandlerFunction()]) {
+      ScriptApp.deleteTrigger(t);
+      removed++;
+    }
+  });
+  return removed;
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("X Automations")
+    .addItem("1. Setup / Verify Schemas", "setupAutomation")
+    .addItem("2. Fetch RSS & Screen Articles", "runResearchAndScreen")
+    .addItem("3. Generate Ideas & Drafts", "runIdeaAndDraftCycle")
+    .addItem("4. Queue Approved Drafts -> Buffer", "runBufferQueueAndSync")
+    .addSeparator()
+    .addItem("Discover Buffer X Channel", "discoverBufferChannels")
+    .addItem("Install Scheduled Triggers", "installTriggers")
+    .addItem("Run Automated Test Suite", "runAllTests")
+    .addToUi();
+}
+
+function onEdit(e) {
+  if (!e || !e.range) return;
+  const sheet = e.range.getSheet();
+  const name = sheet.getName();
+  const row = e.range.getRow();
+  if (row < 2) return;
+
+  const { map } = getHeaderMap_(sheet);
+  if (name === "Research Inbox" && map["Screening Status"] !== undefined && e.range.getColumn() === map["Screening Status"] + 1) {
+    setRecordCell_(sheet, map, row, "Manual Override", true);
+  } else if (name === "Drafts" && map["Status"] !== undefined && e.range.getColumn() === map["Status"] + 1) {
+    const val = String(e.range.getValue() || "").trim();
+    if (val === "Approved") {
+      setRecordCell_(sheet, map, row, "Approved At", new Date());
+    }
+  }
+}
