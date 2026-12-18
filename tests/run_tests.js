@@ -350,8 +350,14 @@ for (let r = 2; r <= inboxSheet.getLastRow(); r++) inboxSheet.getRange(r, 13).se
 
 let draftCalls = 0;
 const mockAiFetch = (url, opts) => {
+  if (!opts || !opts.payload) {
+    return {
+      getResponseCode: () => 200,
+      getContentText: () => '<html><head><meta property="article:published_time" content="2026-12-08T10:00:00Z"/></head><body><p>Custom binary parsers and media codecs written in C++ remain a recurring root cause of remote code execution vulnerabilities.</p></body></html>'
+    };
+  }
   const prompt = JSON.parse(opts.payload).contents[0].parts[0].text;
-  if (!prompt.includes('Idea:') && prompt.includes('Headline:')) {
+  if (!prompt.includes('Proposed angle') && !prompt.includes('Idea:') && prompt.includes('Headline:')) {
     return {
       getResponseCode: () => 200,
       getContentText: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ keep: true, idea: 'Codec RCE engineering lesson', angle: 'Security Lesson', whyItMatters: 'Custom parsers remain a common RCE root cause.' }) }] } }] })
@@ -369,7 +375,7 @@ const mockAiFetch = (url, opts) => {
 
 g.generatePostIdeas({ fetchFn: mockAiFetch, sleepFn: () => {} });
 ideasSheet.getRange(2, 8).setValue('Approved');
-const draftRes = g.generateDrafts({ fetchFn: mockAiFetch, sleepFn: () => {} });
+const draftRes = g.generateDrafts({ fetchFn: mockAiFetch, sleepFn: () => {}, nowMs: fixedNow });
 assert.strictEqual(draftRes.generated, 1);
 assert.strictEqual(draftCalls, 2);
 
@@ -410,5 +416,92 @@ assert.strictEqual(env.ss.getSheetByName('Posted').getRange(2, 4).getValue(), 'b
 
 const logsJoined = env.ss.getSheetByName('Run Logs').getDataRange().getValues().flat().join(' ');
 assert(!logsJoined.includes('test_buffer_placeholder') && !logsJoined.includes('test_gemini_placeholder'));
+
+// 4. Isolated Phase 5 Drafting Safeguard Scenarios (fictional fixtures)
+(function runIsolatedDraftingScenarios() {
+  const iso = createMockEnv();
+  const gi = iso.sandbox;
+  gi.setupAutomation();
+  iso.scriptProps.set('GEMINI_API_KEY', 'test_gemini_placeholder');
+
+  const iSheet = iso.ss.getSheetByName('Post Ideas');
+  const dSheet = iso.ss.getSheetByName('Drafts');
+  const nowIso = Date.parse('2026-12-18T12:00:00Z');
+
+  // Seed 4 fictional ideas: Pending Approval, Rejected, Needs Edit, and Approved (already drafted)
+  iSheet.getRange(2, 1, 4, 12).setValues([
+    ['IDEA-FICT-1', 'Pending idea angle', 'AI', 'Engineering', 'Pending headline', 'https://example.org/p1', 'Why 1', 'Pending Approval', '2026-12-18', '', '', ''],
+    ['IDEA-FICT-2', 'Rejected idea angle', 'AI', 'Engineering', 'Rejected headline', 'https://example.org/p2', 'Why 2', 'Rejected', '2026-12-18', '', '', 'Manual reject'],
+    ['IDEA-FICT-3', 'Needs edit idea angle', 'AI', 'Engineering', 'Needs edit headline', 'https://example.org/p3', 'Why 3', 'Needs Edit', '2026-12-18', '', '', 'Manual edit'],
+    ['IDEA-FICT-4', 'Already drafted idea', 'AI', 'Engineering', 'Already drafted headline', 'https://example.org/p4', 'Why 4', 'Approved', '2026-12-18', '', '', '']
+  ]);
+  // Existing draft for IDEA-FICT-4 while IDEA-FICT-4 is still Approved
+  dSheet.getRange(2, 1, 1, 13).setValues([
+    ['Existing grounded post for p4 with concrete details.', 'https://example.org/p4', 'AI', 'Pending Review', '2026-12-18', 'DRF-FICT-4', 'IDEA-FICT-4', 'Already drafted headline', 'Engineering', 52, 'PASS', '', 'Ready']
+  ]);
+
+  let isoGeminiCalls = 0;
+  const isoFetch = (url, opts) => {
+    if (!opts || !opts.payload) {
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => '<html><head><meta property="article:published_time" content="2026-12-17T10:00:00Z"/></head><body><p>Fictional engineering system reduced tail latency by 15% in local benchmark tests.</p></body></html>'
+      };
+    }
+    isoGeminiCalls++;
+    return {
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ postText: 'Fictional engineering system cut tail latency by 15% in local benchmark tests.' }) }] } }] })
+    };
+  };
+
+  // A. Normal run: Pending Approval, Rejected, Needs Edit must NOT be drafted;
+  //    Approved IDEA-FICT-4 already has matching draft -> 0 extra rows and 0 Gemini calls.
+  const runA = gi.generateDrafts({ fetchFn: isoFetch, sleepFn: () => {}, nowMs: nowIso });
+  assert.strictEqual(runA.generated, 0);
+  assert.strictEqual(runA.geminiCalls, 0, 'Zero Gemini calls when eligible idea already has matching draft');
+  assert.strictEqual(dSheet.getLastRow(), 2, 'Zero extra draft rows created for existing matching draft');
+  assert.strictEqual(iSheet.getRange(2, 8).getValue(), 'Pending Approval', 'Pending Approval unchanged');
+  assert.strictEqual(iSheet.getRange(3, 8).getValue(), 'Rejected', 'Manual Rejected preserved');
+  assert.strictEqual(iSheet.getRange(4, 8).getValue(), 'Needs Edit', 'Manual Needs Edit preserved');
+
+  // B. Dry-run previewPending previews IDEA-FICT-1 without mutating sheets or setting Approved At
+  const previewRes = gi.generateDrafts({ fetchFn: isoFetch, sleepFn: () => {}, dryRun: true, previewPending: true, nowMs: nowIso });
+  assert.strictEqual(previewRes.previews.length, 1, 'Previewed only Pending Approval row');
+  assert.strictEqual(iSheet.getRange(2, 8).getValue(), 'Pending Approval', 'dryRun does not mutate Post Ideas');
+  assert.strictEqual(dSheet.getLastRow(), 2, 'dryRun does not append to Drafts');
+
+  // C. Fresh Approved idea with no existing draft -> exactly 1 creation, then 0 on retry
+  iSheet.getRange(6, 1, 1, 12).setValues([
+    ['IDEA-FICT-5', 'Fresh engineering angle', 'AI', 'Engineering', 'Fresh headline', 'https://example.org/p5', 'Why 5', 'Approved', '2026-12-18', '', '', '']
+  ]);
+  isoGeminiCalls = 0;
+  const runC1 = gi.generateDrafts({ fetchFn: isoFetch, sleepFn: () => {}, nowMs: nowIso });
+  assert.strictEqual(runC1.generated, 1, 'Fresh Approved idea creates exactly 1 draft');
+  assert.strictEqual(dSheet.getLastRow(), 3);
+  assert.strictEqual(dSheet.getRange(3, 12).getValue(), '', 'Approved At stays blank');
+  const callsAfterC1 = isoGeminiCalls;
+  const runC2 = gi.generateDrafts({ fetchFn: isoFetch, sleepFn: () => {}, nowMs: nowIso });
+  assert.strictEqual(runC2.generated, 0, 'Retry creates 0 additional drafts');
+  assert.strictEqual(isoGeminiCalls, callsAfterC1, 'Retry makes 0 Gemini calls');
+
+  // D. Partial failure (API error on 1st, valid on 2nd) + duplicate text across Idea IDs
+  iSheet.getRange(7, 1, 2, 12).setValues([
+    ['IDEA-FICT-6', 'API error idea', 'AI', 'Engineering', 'Err headline', 'https://example.org/p6', 'Why 6', 'Approved', '2026-12-18', '', '', ''],
+    ['IDEA-FICT-7', 'Duplicate text idea', 'AI', 'Engineering', 'Dup text headline', 'https://example.org/p7', 'Why 7', 'Approved', '2026-12-18', '', '', '']
+  ]);
+  let partialCall = 0;
+  const partialFetch = (url, opts) => {
+    if (!opts || !opts.payload) return isoFetch(url, opts);
+    partialCall++;
+    if (partialCall === 1) {
+      return { getResponseCode: () => 500, getContentText: () => 'Internal Error' };
+    }
+    return isoFetch(url, opts); // Returns identical text to IDEA-FICT-5
+  };
+  const runD = gi.generateDrafts({ fetchFn: partialFetch, sleepFn: () => {}, nowMs: nowIso });
+  assert.strictEqual(runD.failedValidation, 2, '1 API error + 1 duplicate text across Idea IDs');
+  assert.strictEqual(dSheet.getRange(4, 4).getValue(), 'Needs Edit', 'Duplicate text across Idea IDs held as Needs Edit');
+})();
 
 console.log('ALL TESTS PASSED!');

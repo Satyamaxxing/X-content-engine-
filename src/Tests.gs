@@ -390,6 +390,77 @@ function runAllTests() {
     !mockSlugMap.has("github.blog/old-slug") && keptGuid && keptGuid.manualOverride === true && keptGuid.screeningStatus === "Shortlist"
   );
 
+  // 8. X-weighted character counting rules
+  assert("X weighted count: 280 exact", countXWeightedChars_("a".repeat(280)) === 280);
+  assert("X weighted count: 281 over limit", countXWeightedChars_("a".repeat(281)) === 281);
+  assert("X weighted count: URL counts as 23", countXWeightedChars_("Check https://example.com/very/long/path/with/many/segments?utm=123") === 29);
+  assert("X weighted count: CJK counts as 2 each", countXWeightedChars_("日本語テスト") === 12);
+  assert("X weighted count: joined ZWJ emoji counts as 2", countXWeightedChars_("Dev 👨‍💻 ship") === 11);
+
+  const v280 = validateDraftStyle_("a".repeat(280));
+  const v281 = validateDraftStyle_("a".repeat(281));
+  assert("Draft length boundary: 280 passes, 281 fails", v280.valid === true && v281.valid === false && v281.lengthValid === false);
+
+  // 9. Factual grounding & style separation tests (fictional fixtures)
+  const sampleEvidence = {
+    sourceUrl: "https://example.org/advisory-1",
+    sourceText: "On Dec 10, 2026, Acme Cloud rotated internal CI credentials after unauthorized workflow access. Our audit found no evidence of unauthorized access to customer data. Acme Cloud is migrating its own systems by Q2 2027. Benchmark tests showed a 40% cache hit improvement on the Acme-Eval suite, and the eval retained useful signal.",
+    publishedDate: "2026-12-10T10:00:00Z",
+    verifiedQuotes: ["no evidence of unauthorized access to customer data"]
+  };
+  const nowCheck = Date.parse("2026-12-18T12:00:00Z");
+
+  const validScoped = validateDraftStyle_(
+    "Acme Cloud rotated internal CI credentials while reporting no evidence of unauthorized access to customer data. Isolating CI secrets from prod remains essential.",
+    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
+  );
+  assert("Positive control: valid scoped draft passes", validScoped.valid === true && validScoped.styleValid === true && validScoped.factualValid === true);
+
+  const stylishUnsupported = validateDraftStyle_(
+    "Acme Cloud's breach proves every CI pipeline is completely broken and customer tokens were stolen.",
+    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
+  );
+  assert(
+    "Stylish-but-unsupported draft is held even when style passes",
+    stylishUnsupported.styleValid === true && stylishUnsupported.factualValid === false && stylishUnsupported.valid === false && stylishUnsupported.label.indexOf("FACTUAL:FAIL") !== -1
+  );
+
+  const unsupportedScope = validateDraftStyle_(
+    "Acme Cloud set a new industry deadline for 2028 after the CI incident.",
+    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
+  );
+  assert("Unsupported scope/year (industry deadline / 2028) is held", unsupportedScope.valid === false && unsupportedScope.factualValid === false);
+
+  const unsupportedCertainty = validateDraftStyle_(
+    "The only method to secure CI pipelines is hardware keys, and free tokens are guaranteed.",
+    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
+  );
+  assert("Unsupported certainty/exclusivity is held", unsupportedCertainty.valid === false && unsupportedCertainty.factualValid === false);
+
+  const paraphrasedConflict = validateDraftStyle_(
+    "Benchmarks are useless here because Acme's evaluation showed no signal at all.",
+    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
+  );
+  assert("Paraphrased contradiction ('useless' vs 'retained useful signal') is held", paraphrasedConflict.valid === false && paraphrasedConflict.factualValid === false);
+
+  const staleEvCheck = validateDraftStyle_(
+    "Acme Cloud rotated internal CI credentials cleanly.",
+    { evidencePacket: { sourceUrl: "https://example.org/old", sourceText: "Acme Cloud rotated internal CI credentials.", publishedDate: "2025-01-01T00:00:00Z" }, requireFactualCheck: true, nowMs: nowCheck }
+  );
+  assert("Stale evidence (>30d) is held", staleEvCheck.valid === false && staleEvCheck.factualValid === false);
+
+  const missingEvCheck = validateDraftStyle_(
+    "Acme Cloud rotated internal CI credentials cleanly.",
+    { evidencePacket: { selfRating: 10, grounded: true }, requireFactualCheck: true, nowMs: nowCheck }
+  );
+  assert("Missing/malformed evidence with model selfRating is held", missingEvCheck.valid === false && missingEvCheck.factualValid === false);
+
+  const badQuoteCheck = validateDraftStyle_(
+    "Acme Cloud rotated internal CI credentials cleanly.",
+    { evidencePacket: { sourceUrl: "https://example.org/a", sourceText: "Acme Cloud rotated internal CI credentials.", verifiedQuotes: ["fabricated quote not in source"] }, requireFactualCheck: true, nowMs: nowCheck }
+  );
+  assert("Unverified quote missing from sourceText is held", badQuoteCheck.valid === false && badQuoteCheck.factualValid === false);
+
   const passed = results.filter(r => r.pass).length;
   const failed = results.length - passed;
   const summary = "Tests: " + passed + "/" + results.length + " passed, " + failed + " failed.";

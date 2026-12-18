@@ -519,3 +519,66 @@ function mergeSupersededMetadata_(canonical, obsolete) {
     canonical.ideaStatus = obsolete.ideaStatus;
   }
 }
+
+/**
+ * Fetches read-only article context (plain text + publication/updated date)
+ * for factual grounding. Treats fetched content as untrusted data.
+ */
+function fetchArticleContext_(url, fetchFn, maxChars) {
+  const cleanUrl = canonicalizeUrl_(url) || String(url || "").trim();
+  if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+    return { ok: false, sourceUrl: cleanUrl, sourceText: "", publishedDate: "", updatedDate: "", error: "Invalid URL" };
+  }
+
+  const fetcher = fetchFn || (typeof UrlFetchApp !== "undefined" ? UrlFetchApp.fetch : null);
+  if (!fetcher) {
+    return { ok: false, sourceUrl: cleanUrl, sourceText: "", publishedDate: "", updatedDate: "", error: "No fetch function available" };
+  }
+
+  try {
+    const res = fetcher(cleanUrl, { muteHttpExceptions: true, followRedirects: true });
+    const code = res && typeof res.getResponseCode === "function" ? res.getResponseCode() : 0;
+    if (code !== 200) {
+      return { ok: false, sourceUrl: cleanUrl, sourceText: "", publishedDate: "", updatedDate: "", error: "HTTP " + code };
+    }
+
+    const rawHtml = String(res.getContentText() || "");
+    const pubMatch =
+      rawHtml.match(/<meta[^>]+(?:property|name)=["'](?:article:published_time|publishdate|pubdate|datePublished)["'][^>]+content=["']([^"']+)["']/i) ||
+      rawHtml.match(/<time[^>]+datetime=["']([^"']+)["']/i);
+    const updMatch =
+      rawHtml.match(/<meta[^>]+(?:property|name)=["'](?:article:modified_time|last-modified|dateModified)["'][^>]+content=["']([^"']+)["']/i);
+
+    const stripped = rawHtml
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, maxChars || 12000);
+
+    return {
+      ok: stripped.length > 0,
+      sourceUrl: cleanUrl,
+      sourceText: stripped,
+      publishedDate: pubMatch ? pubMatch[1].trim() : "",
+      updatedDate: updMatch ? updMatch[1].trim() : ""
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      sourceUrl: cleanUrl,
+      sourceText: "",
+      publishedDate: "",
+      updatedDate: "",
+      error: err && err.message ? err.message : String(err)
+    };
+  }
+}

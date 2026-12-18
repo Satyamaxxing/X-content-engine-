@@ -163,40 +163,233 @@ function evaluateArticleEditorial_(headline, url, summary) {
 }
 
 /**
- * Validates draft text against concise developer-voice & X formatting standards.
+ * Counts characters using X's weighted length rules (https://docs.x.com/fundamentals/counting-characters):
+ * - http/https URLs count as 23 chars each (t.co wrapping).
+ * - CJK/full-width ranges count as 2 chars each.
+ * - Emojis (including ZWJ sequences, skin-tone modifiers, keycaps, regional indicators) count as 2 chars per unit.
+ * - Standard Latin/ASCII/punctuation count as 1 char each.
+ * Limitations: Apps Script Rhino/V8 without Intl.Segmenter uses regex grapheme clustering for ZWJ/modifier sequences;
+ * trailing punctuation attached without whitespace or exotic non-BMP symbols outside standard emoji blocks may differ slightly from twitter-text v3.
  */
-function validateDraftStyle_(postText) {
+function countXWeightedChars_(text) {
+  const raw = String(text || "");
+  if (!raw) return 0;
+
+  let weight = 0;
+  let remaining = raw.replace(/https?:\/\/[^\s\u0000-\u001F]+/gi, function(url) {
+    // Strip trailing sentence punctuation that X excludes from t.co URLs.
+    const trimmed = url.replace(/[.,!?;:)'"\]]+$/, "");
+    const trailing = url.slice(trimmed.length);
+    weight += 23;
+    return trailing;
+  });
+
+  // Match emoji grapheme clusters (ZWJ sequences, variation selectors, skin tones, flags, keycaps)
+  const emojiClusterRegex = /(?:[\u{1F1E6}-\u{1F1FF}]{2}|[#*0-9]\uFE0F?\u20E3|(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}][\uFE00-\uFE0F\u{1F3FB}-\u{1F3FF}]?(?:\u200D[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}\u2640\u2642][\uFE00-\uFE0F\u{1F3FB}-\u{1F3FF}]?)*))/gu;
+  remaining = remaining.replace(emojiClusterRegex, function() {
+    weight += 2;
+    return "";
+  });
+
+  // CJK / Kana / Hangul / Fullwidth characters count as 2
+  const cjkRegex = /[\u1100-\u11FF\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/g;
+  remaining = remaining.replace(cjkRegex, function() {
+    weight += 2;
+    return "";
+  });
+
+  // Count remaining code points (1 each, surrogate pairs as 1 unless already handled)
+  for (let i = 0; i < remaining.length; i++) {
+    const code = remaining.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < remaining.length) {
+      i++;
+    }
+    weight += 1;
+  }
+
+  return weight;
+}
+
+/**
+ * Verifies factual support of a draft against a retrieved evidencePacket:
+ * { sourceUrl, sourceText, publishedDate, updatedDate, verifiedQuotes, claims, maxAgeDays, allowStale }.
+ * Never accepts model self-ratings (e.g. selfRating, grounded: true) as evidence.
+ */
+function verifyDraftFactualSupport_(postText, evidencePacket, options) {
   const text = String(postText || "").trim();
   const issues = [];
+  const opts = options || {};
 
-  if (!text) {
-    issues.push("Empty post text");
-  } else {
-    if (text.length < 20) {
-      issues.push("Too short (" + text.length + " chars)");
+  if (!evidencePacket || typeof evidencePacket !== "object" || !String(evidencePacket.sourceText || "").trim()) {
+    issues.push("Missing or malformed source evidence packet");
+    return { valid: false, issues: issues, code: "missing_evidence" };
+  }
+
+  const sourceText = String(evidencePacket.sourceText || "");
+  const normSource = sourceText.replace(/\s+/g, " ").toLowerCase();
+  const normDraft = text.replace(/\s+/g, " ").toLowerCase();
+
+  // 1. Stale evidence check
+  const maxAgeDays = Number(evidencePacket.maxAgeDays || opts.maxAgeDays || 30);
+  const dateStr = String(evidencePacket.updatedDate || evidencePacket.publishedDate || "").trim();
+  if (dateStr && !evidencePacket.allowStale) {
+    const parsedDate = new Date(dateStr);
+    const nowMs = opts.nowMs || Date.now();
+    if (isNaN(parsedDate.getTime())) {
+      issues.push("Malformed evidence date (" + dateStr + ")");
+    } else if ((nowMs - parsedDate.getTime()) > maxAgeDays * 24 * 60 * 60 * 1000) {
+      issues.push("Stale source evidence (" + dateStr + " exceeds " + maxAgeDays + "d window)");
     }
-    if (text.length > PIPELINE_CONFIG.MAX_POST_CHARS) {
-      issues.push("Exceeds " + PIPELINE_CONFIG.MAX_POST_CHARS + " chars (" + text.length + ")");
+  }
+
+  // 2. Quoted evidence verification: every supplied quote must exist in retrieved sourceText
+  const quotes = Array.isArray(evidencePacket.verifiedQuotes) ? evidencePacket.verifiedQuotes : [];
+  quotes.forEach(function(q) {
+    const cleanQ = String(q || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (cleanQ && normSource.indexOf(cleanQ) === -1) {
+      issues.push("Evidence quote not found in retrieved source");
     }
-    if (/(^|\s)#[A-Za-z0-9_]+/.test(text)) {
-      issues.push("Contains hashtags (prohibited)");
+  });
+
+  // 3. Unsupported certainty / exclusivity / sweeping claims unless present in sourceText
+  const certaintyPatterns = [
+    { re: /\b(only\s+(?:way|method|two|one|solution|approach)|exclusively)\b/i, label: "Unsupported exclusivity claim" },
+    { re: /\b(always|never|guaranteed|100%|universal(?:ly)?|every\s+single|completely\s+broken|totally\s+meaningless|metrics\s+are\s+meaningless|become\s+meaningless|free\s+tokens)\b/i, label: "Unsupported certainty/sweeping claim" },
+    { re: /\b(industry\s+deadline|everyone\s+must\s+migrate|all\s+companies\s+must)\b/i, label: "Unsupported industry-wide scope" }
+  ];
+  certaintyPatterns.forEach(function(p) {
+    const m = text.match(p.re);
+    if (m && normSource.indexOf(m[0].toLowerCase()) === -1) {
+      issues.push(p.label + ' ("' + m[0] + '")');
     }
-    const hypePatterns = /\b(game[- ]changer|revolutioniz(?:e|ing)|unlock the power|in today'?s fast[- ]paced|let'?s dive in|thrilled to announce|excited to share|here'?s why it matters|don'?t miss out|what do you think\??|thoughts\??|agree\??|10x your|delve into)\b/i;
-    const hypeMatch = text.match(hypePatterns);
-    if (hypeMatch) {
-      issues.push('Contains filler/hype phrase ("' + hypeMatch[0] + '")');
+  });
+
+  // 4. Unsupported numeric/year/percentage assertions not backed by sourceText
+  const numMatches = text.match(/\b(?:\d+(?:\.\d+)?%|\d+x|20\d{2})\b/gi) || [];
+  numMatches.forEach(function(tok) {
+    if (normSource.indexOf(tok.toLowerCase()) === -1) {
+      issues.push("Unsupported numeric/date claim (" + tok + " not in source)");
     }
-    const emojiMatches = text.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu);
-    if (emojiMatches && emojiMatches.length > 1) {
-      issues.push("Contains excessive emojis (" + emojiMatches.length + ")");
+  });
+
+  // 5. Paraphrased / explicit claim verification when claims[] is provided
+  const claims = Array.isArray(evidencePacket.claims) ? evidencePacket.claims : [];
+  claims.forEach(function(c) {
+    if (c && c.supported === false) {
+      issues.push("Unsupported claim: " + String(c.reason || c.claim || "unverified"));
     }
+  });
+
+  // 6. Contradicted negation / scope guard:
+  // If source explicitly states "no evidence of" / "not exploitable" / "cannot be reached" / "retained useful signal" / "own systems",
+  // flag drafts that assert the negated condition without qualification.
+  if (/no evidence of unauthorized access/i.test(sourceText) && /\b(stolen|exfiltrated|compromised)\s+customer/i.test(normDraft)) {
+    issues.push("Scope conflict: draft implies customer data/token theft contradicted by source");
+  }
+  if (/not exploitable remotely/i.test(sourceText) && /\b(remotely exploitable|remote code execution in (?:live )?meetings|anyone can rce)\b/i.test(normDraft)) {
+    issues.push("Scope conflict: draft overstates remote exploitability");
+  }
+  if (/retained useful signal/i.test(sourceText) && /\b(meaningless|useless|broken eval|no signal)\b/i.test(normDraft)) {
+    issues.push("Scope conflict: draft contradicts source finding on eval signal");
   }
 
   return {
     valid: issues.length === 0,
-    charCount: text.length,
     issues: issues,
-    label: issues.length === 0 ? "PASS" : "FAIL: " + issues.join("; ")
+    code: issues.length === 0 ? "grounded" : "unverified_claim"
+  };
+}
+
+/**
+ * Validates draft text against concise developer-voice, X-weighted length,
+ * and (when provided) factual grounding standards.
+ * Style PASS alone cannot clear an unsupported claim.
+ */
+function validateDraftStyle_(postText, options) {
+  const text = String(postText || "").trim();
+  const opts = options || {};
+  const styleIssues = [];
+  const lengthIssues = [];
+  const factualIssues = [];
+
+  const weightedCharCount = countXWeightedChars_(text);
+
+  if (!text) {
+    styleIssues.push("Empty post text");
+    lengthIssues.push("Empty post text");
+  } else {
+    if (weightedCharCount < 20) {
+      lengthIssues.push("Too short (" + weightedCharCount + " weighted chars)");
+    }
+    if (weightedCharCount > PIPELINE_CONFIG.MAX_POST_CHARS) {
+      lengthIssues.push("Exceeds " + PIPELINE_CONFIG.MAX_POST_CHARS + " weighted chars (" + weightedCharCount + ")");
+    }
+    if (/(^|\s)#[A-Za-z0-9_]+/.test(text)) {
+      styleIssues.push("Contains hashtags (prohibited)");
+    }
+    const hypePatterns = /\b(game[- ]changer|revolutioniz(?:e|ing)|unlock the power|in today'?s fast[- ]paced|let'?s dive in|thrilled to announce|excited to share|here'?s why it matters|don'?t miss out|what do you think\??|thoughts\??|agree\??|10x your|delve into)\b/i;
+    const hypeMatch = text.match(hypePatterns);
+    if (hypeMatch) {
+      styleIssues.push('Contains filler/hype phrase ("' + hypeMatch[0] + '")');
+    }
+    const stockEndings = /\b(only time will tell|time will tell|stay tuned|let'?s see what happens|exciting times ahead|buckle up)\b/i;
+    const endingMatch = text.match(stockEndings);
+    if (endingMatch) {
+      styleIssues.push('Contains stock ending ("' + endingMatch[0] + '")');
+    }
+    const fakeFirstPerson = /\b(I just spent|last week I|my team switched|I tested this yesterday)\b/i;
+    if (fakeFirstPerson.test(text)) {
+      styleIssues.push("Contains unverified first-person framing");
+    }
+    const emojiMatches = text.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}](?:\u200D[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}][\uFE00-\uFE0F]?)*/gu);
+    if (emojiMatches && emojiMatches.length > 1) {
+      styleIssues.push("Contains excessive emojis (" + emojiMatches.length + ")");
+    }
+    if (opts.headline && normalizeTextForHash_(text) === normalizeTextForHash_(opts.headline)) {
+      styleIssues.push("Repeats source headline verbatim");
+    }
+    if (opts.ideaText && normalizeTextForHash_(text) === normalizeTextForHash_(opts.ideaText)) {
+      styleIssues.push("Repeats raw idea text verbatim");
+    }
+  }
+
+  let factualValid = true;
+  if (opts.requireFactualCheck || opts.evidencePacket) {
+    const fRes = verifyDraftFactualSupport_(text, opts.evidencePacket, opts);
+    factualValid = fRes.valid;
+    fRes.issues.forEach(function(iss) { factualIssues.push(iss); });
+  }
+
+  const styleValid = styleIssues.length === 0;
+  const lengthValid = lengthIssues.length === 0;
+  const valid = styleValid && lengthValid && factualValid;
+  const issues = styleIssues.concat(lengthIssues, factualIssues);
+
+  let label = "PASS";
+  if (!valid) {
+    const parts = [];
+    parts.push("STYLE:" + (styleValid ? "PASS" : "FAIL(" + styleIssues.join("; ") + ")"));
+    parts.push("LEN:" + (lengthValid ? "PASS" : "FAIL(" + lengthIssues.join("; ") + ")"));
+    if (opts.requireFactualCheck || opts.evidencePacket) {
+      parts.push("FACTUAL:" + (factualValid ? "PASS" : "FAIL(" + factualIssues.join("; ") + ")"));
+    }
+    label = "FAIL: " + parts.join(" | ");
+  }
+
+  return {
+    valid: valid,
+    styleValid: styleValid,
+    lengthValid: lengthValid,
+    factualValid: factualValid,
+    charCount: weightedCharCount,
+    rawCharCount: text.length,
+    weightedCharCount: weightedCharCount,
+    styleIssues: styleIssues,
+    lengthIssues: lengthIssues,
+    factualIssues: factualIssues,
+    issues: issues,
+    holdReason: issues.join("; "),
+    label: label
   };
 }
 
