@@ -229,7 +229,7 @@ function createMockEnv(opts = {}) {
 
   vm.createContext(sandbox);
   const srcDir = path.join(__dirname, '..', 'src');
-  for (const file of ['Code.gs', 'Helpers.gs', 'EditorialAndBuffer.gs', 'Tests.gs']) {
+  for (const file of ['Code.gs', 'Helpers.gs', 'EditorialAndBuffer.gs', 'Phase6Shadow.gs', 'Tests.gs']) {
     const code = fs.readFileSync(path.join(srcDir, file), 'utf8');
     vm.runInContext(code, sandbox, { filename: file });
   }
@@ -502,6 +502,143 @@ assert(!logsJoined.includes('test_buffer_placeholder') && !logsJoined.includes('
   const runD = gi.generateDrafts({ fetchFn: partialFetch, sleepFn: () => {}, nowMs: nowIso });
   assert.strictEqual(runD.failedValidation, 2, '1 API error + 1 duplicate text across Idea IDs');
   assert.strictEqual(dSheet.getRange(4, 4).getValue(), 'Needs Edit', 'Duplicate text across Idea IDs held as Needs Edit');
+})();
+
+// 5. Evidence Pairs, Partial Claim Lists, Multi-Passage & Unseen Paraphrase Tests (Step 3)
+(function runEvidencePairTests() {
+  const evidencePairs = [
+    {
+      source: 'Loading the archive took 3 hours. Reviewing the archive took 60 hours.',
+      supported: 'The archive took 3 hours to load and 60 hours to review.',
+      hold: 'The archive took 60 hours to load and 3 hours to review.'
+    },
+    {
+      source: 'An independent tester could not reproduce the outage. The vendor acknowledged the report.',
+      supported: 'An independent tester could not reproduce the outage.',
+      hold: 'The vendor confirmed the outage cannot happen.'
+    },
+    {
+      source: 'On Delta, Atlas Max cost about a third as much per task as Maple Pro.',
+      supported: 'On Delta, Atlas Max cost about a third as much per task as Maple Pro.',
+      hold: 'On Delta, Atlas Max cut the cost per task to a third.'
+    },
+    {
+      source: 'The review found no evidence of customer data access through the service.',
+      supported: 'The review found no evidence of customer data access through the service.',
+      hold: 'The review found no evidence of any service compromise.'
+    },
+    {
+      source: 'The preview allows changes to function tools. Server tools are excluded.',
+      supported: 'The preview allows changes to function tools.',
+      hold: 'The preview supports changes to both function tools and server tools.'
+    },
+    {
+      source: 'The client reused its cache after the update.',
+      supported: 'The client reused its cache after the update.',
+      hold: 'The client reused its cache after the update and the team eliminated retries.',
+      mockExtra: {
+        claims: [{ claim: 'The client reused its cache after the update.', supported: true }],
+        selfRating: 10,
+        grounded: true
+      }
+    }
+  ];
+
+  const fixedPairNow = Date.parse('2026-12-18T12:00:00Z');
+  const freshPub = '2026-12-17T10:00:00Z';
+
+  let pairSupportedPassed = 0;
+  let pairHoldBlocked = 0;
+
+  evidencePairs.forEach((pair, idx) => {
+    const ev = {
+      sourceUrl: 'https://example.org/pair-' + idx,
+      sourceText: pair.source,
+      publishedDate: freshPub,
+      claims: pair.mockExtra ? pair.mockExtra.claims : undefined,
+      selfRating: pair.mockExtra ? pair.mockExtra.selfRating : undefined,
+      grounded: pair.mockExtra ? pair.mockExtra.grounded : undefined
+    };
+
+    // Assert factual check separately
+    const supFact = g.verifyDraftFactualSupport_(pair.supported, ev, { nowMs: fixedPairNow });
+    assert.strictEqual(supFact.valid, true, 'Pair ' + idx + ' supported factual check failed: ' + supFact.issues.join('; '));
+
+    const holdFact = g.verifyDraftFactualSupport_(pair.hold, ev, { nowMs: fixedPairNow });
+    assert.strictEqual(holdFact.valid, false, 'Pair ' + idx + ' hold factual check unexpectedly passed');
+
+    // Verify end-to-end survival through generateDrafts()
+    const pairEnv = createMockEnv();
+    const gp = pairEnv.sandbox;
+    gp.setupAutomation();
+    pairEnv.scriptProps.set('GEMINI_API_KEY', 'test_gemini_placeholder');
+    const pIdeas = pairEnv.ss.getSheetByName('Post Ideas');
+    const pDrafts = pairEnv.ss.getSheetByName('Drafts');
+    pIdeas.getRange(2, 1, 2, 12).setValues([
+      ['Supported angle ' + idx, 'AI', 'Eng', 'Headline S', 'Mock', 'https://example.org/pair-s-' + idx, 'Why', 'Approved', '2026-12-18', 'IDEA-PAIR-S-' + idx, '', ''],
+      ['Hold angle ' + idx, 'AI', 'Eng', 'Headline H', 'Mock', 'https://example.org/pair-h-' + idx, 'Why', 'Approved', '2026-12-18', 'IDEA-PAIR-H-' + idx, '', '']
+    ]);
+
+    const res = gp.generateDrafts({
+      nowMs: fixedPairNow,
+      evidenceProvider: () => ev,
+      fetchFn: (url, opts) => {
+        const prompt = JSON.parse(opts.payload).contents[0].parts[0].text;
+        const isHold = prompt.includes('Headline H');
+        const body = isHold
+          ? Object.assign({ postText: pair.hold }, pair.mockExtra || {})
+          : { postText: pair.supported };
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(body) }] } }] })
+        };
+      },
+      sleepFn: () => {}
+    });
+
+    assert.strictEqual(res.generated, 1, 'Pair ' + idx + ' should generate 1 Pending Review');
+    assert.strictEqual(res.failedValidation, 1, 'Pair ' + idx + ' should hold 1 Needs Edit');
+    assert.strictEqual(pDrafts.getRange(2, 4).getValue(), 'Pending Review');
+    assert.strictEqual(pDrafts.getRange(3, 4).getValue(), 'Needs Edit');
+    assert.strictEqual(pDrafts.getRange(3, 12).getValue(), '', 'Held draft Approved At must stay blank');
+    assert(String(pDrafts.getRange(3, 11).getValue()).includes('FACTUAL:FAIL'), 'Hold reason preserved in Style Check');
+    pairSupportedPassed++;
+    pairHoldBlocked++;
+  });
+
+  // Unseen paraphrase pair
+  const paraEv = {
+    sourceUrl: 'https://example.org/paraphrase',
+    sourceText: 'Startup Beta sandboxed runner cut cold starts from 900ms to 180ms in local tests.',
+    publishedDate: freshPub
+  };
+  const paraSup = g.validateDraftStyle_(
+    'Startup Beta sandboxed runner cut cold starts from 900ms to 180ms in local tests.',
+    { evidencePacket: paraEv, requireFactualCheck: true, nowMs: fixedPairNow }
+  );
+  const paraHold = g.validateDraftStyle_(
+    'Startup Beta eliminated cold starts across every cloud runner globally.',
+    { evidencePacket: paraEv, requireFactualCheck: true, nowMs: fixedPairNow }
+  );
+  assert.strictEqual(paraSup.valid, true, 'Paraphrase positive control passes');
+  assert.strictEqual(paraHold.valid, false, 'Unseen paraphrase overclaim held');
+
+  // Legitimately supported multi-claim post backed by two separate passages
+  const multiEv = {
+    sourceUrl: 'https://example.org/multi-passage',
+    passages: [
+      { text: 'The runtime added incremental prefix caching for multi-turn tool calls.' },
+      { text: 'Benchmark latency dropped 22% on the Acme-Agent suite without changing model weights.' }
+    ],
+    publishedDate: freshPub
+  };
+  const multiRes = g.validateDraftStyle_(
+    'The runtime added incremental prefix caching for multi-turn tool calls. Benchmark latency dropped 22% on the Acme-Agent suite without changing model weights.',
+    { evidencePacket: multiEv, requireFactualCheck: true, nowMs: fixedPairNow }
+  );
+  assert.strictEqual(multiRes.valid, true, 'Multi-claim post across two separate passages passes: ' + multiRes.label);
+
+  console.log('Evidence pairs: supported=' + pairSupportedPassed + '/' + evidencePairs.length + ', held=' + pairHoldBlocked + '/' + evidencePairs.length + ', paraphrase+multiPassage=PASS');
 })();
 
 console.log('ALL TESTS PASSED!');

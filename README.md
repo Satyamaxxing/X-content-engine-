@@ -1,206 +1,110 @@
 # X Content Engine
 
-A zero-cost (`₹0` / free-tier) editorial research, screening, drafting, and Buffer scheduling pipeline for X (Twitter), built on **Google Sheets** and **Google Apps Script**.
-
-Instead of pushing automated volume or spam, X Content Engine prioritizes a **high editorial bar** and **human-in-the-loop approval**:
-- Collects and deduplicates RSS/Atom feeds with a strict 7-day rolling window and per-source cap (`15`/source).
-- Screens articles using context-sensitive technical, security, and promotional filters without inflating scores from source or category labels.
-- Optionally uses the **Google AI Studio Gemini API Free Tier** (or transparent manual scaffolds when unconfigured) to propose angles and concise drafts.
-- Enforces style/length checks and **explicit human approval** before queueing posts via the **Buffer GraphQL API**, respecting Buffer Free plan limits (`10` queued posts per channel).
-
----
+Autonomous, zero-cost (**₹0**) Google Sheets + Google Apps Script pipeline for researching technical news, generating personalized original and news-grounded X posts, validating factual accuracy and style, queueing approved posts via Buffer GraphQL, and syncing published URLs back to Google Sheets.
 
 ## Architecture & Workflow
 
-Every stage of the pipeline is tracked visibly inside Google Sheets with explicit human review checkpoints before anything moves downstream:
-
-```mermaid
-flowchart LR
-    S["Sources (RSS/Atom Feeds)"] -->|"fetchRSSFeeds()"| RI["Research Inbox (7-day window, 15/source)"]
-    RI -->|"screenResearchArticles()"| RIS["Shortlist / Manual Review / Reject"]
-    RIS -->|"generatePostIdeas()"| PI["Post Ideas (Review & Approve Angle)"]
-    PI -->|"generateDrafts() [Approved Ideas]"| DR["Drafts (Style Check + Pending Review)"]
-    DR -->|"queueApprovedDrafts() [Approved Drafts Only]"| CQ["Content Queue (Ready to Queue)"]
-    CQ -->|"pushApprovedQueueToBuffer()"| BUF["Buffer GraphQL API (Max 10 Active Slots)"]
-    BUF -->|"syncBufferStatuses()"| PO["Posted (Archive + Post URL)"]
-```
-
-### Spreadsheet Tabs
-
-Running `setupAutomation()` automatically creates and verifies all 7 tabs with bold frozen headers and data validations without overwriting existing data:
-
-| Tab | Role | Key Columns |
-| --- | --- | --- |
-| `Sources` | Feed registry & health telemetry | `Source Name`, `RSS Feed URL`, `Category`, `Enabled`, `Last Fetched At`, `Last Fetch Status`, `Items Found`, `Last Error` |
-| `Research Inbox` | Deduplicated 7-day article inbox & screening | `Headline`, `Source`, `Published Date`, `Article URL`, `Category`, `Collected At`, `Feed Summary`, `Editorial Score`, `Screening Status`, `Screening Reason`, `Auto Screening Status`, `Manual Override`, `Idea Status` |
-| `Post Ideas` | Editorial angles from `Shortlist` rows | `Idea`, `Category`, `Angle`, `Source Headline`, `Source`, `URL`, `Why it Matters`, `Status`, `Created At`, `Idea ID`, `Canonical URL`, `Generation Method` |
-| `Drafts` | Generated posts & human approval gate | `Post Text`, `Source URL`, `Category`, `Status`, `Created At`, `Draft ID`, `Idea ID`, `Source Headline`, `Angle`, `Char Count`, `Style Check`, `Approved At`, `Notes` |
-| `Content Queue` | Buffer dispatch & retry state machine | `Post Text`, `Scheduled Date`, `Status`, `Notes`, `Draft ID`, `Source URL`, `Category`, `Buffer Post ID`, `Channel ID`, `Retry Count`, `Last Attempt At`, `Last Error` |
-| `Posted` | Reconciled published posts archive | `Post Text`, `Published Date`, `Post URL`, `Buffer Post ID`, `Draft ID`, `Source URL`, `Synced At` |
-| `Run Logs` | Capped (`500` rows) execution & error log | `Timestamp`, `Function`, `Status`, `Processed`, `Skipped/Failed`, `Details` |
-
----
-
-## Tech Stack
-
-- **Storage & Editorial UI:** Google Sheets
-- **Runtime & Orchestration:** Google Apps Script (Chrome V8 runtime, `LockService`, `PropertiesService`, `XmlService`, `UrlFetchApp`, `ScriptApp`)
-- **AI Drafting (Optional, ₹0):** Google AI Studio Gemini API Free Tier (`generativelanguage.googleapis.com/v1beta`)
-- **Scheduling & Publishing:** Buffer Public GraphQL API (`https://api.buffer.com`)
-- **Local Verification:** Node.js (zero external npm dependencies; runs `src/*.gs` inside a sandboxed VM harness)
-
----
-
-## Features
-
-- **Resilient RSS & Atom Ingestion (`fetchRSSFeeds`)**
-  - Supports RSS 2.0 (`<pubDate>`, `<dc:date>`, `<guid>`) and Atom (`rel="alternate"` `<link>`, `<id>`, `<published>`, `<updated>`).
-  - Enforces the 7-day rolling cutoff and safe `DD/MM/YYYY` + ISO/RFC-2822 date parsing on **both** newly fetched items and preserved existing rows.
-  - Preserves screening metadata (`H:M`) and human manual overrides locked to canonical URLs across row sorts and prunings.
-  - Canonicalizes URLs (strips `utm_*`, `fbclid`, `gclid`, fragments, trailing slashes, and `www.`/`http(s)` differences for dedup).
-  - Narrow same-source redirect & GUID deduplication (`deduplicateSameSourceRedirects_`) merges changed URL slugs only upon stable `<guid>` match or verified `301`/`302`/`303`/`307`/`308` redirect, never on headline similarity alone.
-  - Isolates per-source HTTP/XML failures so one broken feed never wipes existing valid articles.
-
-- **Context-Sensitive Editorial Screening (`screenResearchArticles`)**
-  - Scores strictly from article headline, structural URL cues, and read-only `Feed Summary` text—never concatenating `Source` or `Category` into keyword matching.
-  - Uses context-aware cybersecurity detection (`breach`, `breached`, `hackers`, `take control of ... devices`, CVEs, advisories) with negative guards against unrelated phrases (`breach of contract`, `version control`, `remote control`, `control group`).
-  - Filters out routine hiring posts, startup funding fluff without technical depth, vendor product pitches, corporate PR outages without technical root cause, and thin policy statements.
-  - Automatically detects and locks human edits to `Screening Status` (`Manual Override = TRUE`).
-
-- **Editorial Idea & Draft Pipeline (`generatePostIdeas`, `generateDrafts`, `queueApprovedDrafts`)**
-  - Deduplicates URLs across `Post Ideas`, `Drafts`, `Content Queue`, and `Posted` so recurring feed items do not spawn duplicate ideas.
-  - Validates generated drafts via `validateDraftStyle_()` (≤ 280 characters, zero hashtags, zero hype/corporate filler, bounded emojis) with one corrective retry before flagging `Needs Edit`.
-  - Enforces a strict approval gate: **only** drafts explicitly marked `Approved` and passing validation can enter `Content Queue`.
-
-- **Buffer Free-Plan Safe Publishing (`pushApprovedQueueToBuffer`, `syncBufferStatuses`)**
-  - Respects Buffer Free plan limits (checks `isQueuePaused` and caps active queued posts at `10` per channel, deferring cleanly as `Queue Full Deferred` when full).
-  - Prevents duplicate submissions across `Draft ID`, `Buffer Post ID`, normalized text hashes, and active/sent Buffer posts.
-  - Handles GraphQL `MutationError` unions, HTTP `401`/`403` auth errors, and `429`/`5xx` exponential backoff retries safely.
-  - Reconciles `sent` posts back to `Posted` with `externalLink` and `sentAt`.
-
----
-
-## Project Structure
-
 ```text
-x-content-engine/
-├── .clasp.json.example      # Placeholder clasp binding config (copy to .clasp.json locally)
-├── .claspignore             # Excludes tests, docs, and config files from clasp push
-├── .gitignore               # Protects .clasp.json, .clasprc.json, .env, CSV exports, backups
-├── LICENSE                  # MIT license template (confirm holder/license before publishing)
-├── README.md
-├── package.json             # Local Node test runner script (zero dependencies)
-├── src/
-│   ├── appsscript.json      # Apps Script manifest (V8 runtime & least-privilege OAuth scopes)
-│   ├── Code.gs              # Public entrypoints, config schemas, pipeline orchestration, UI menu
-│   ├── EditorialAndBuffer.gs# Editorial scorer, draft validator, Gemini & Buffer GraphQL clients
-│   ├── Helpers.gs           # Sheet helpers, date/URL/XML parsers, redirect checks, Run Logs
-│   └── Tests.gs             # Built-in unit & regression test suite (runAllTests)
-└── tests/
-    └── run_tests.js         # Local Node.js Apps Script mock harness & E2E integration tests
+RSS Sources (5 feeds) ──► Research Inbox ──► Editorial Screening (score / Shortlist / Manual Override)
+                                                  │
+                                                  ▼
+                                  generatePostIdeas()  +  generateOriginalPostIdeas()
+                                  (source-grounded news)   (RSS-free questions, opinions, CS, humour)
+                                                  │
+                                                  ▼
+                                          generateDrafts()
+                            (1 controlled style rewrite + factual/fake-stat/first-person checks)
+                                                  │
+                                                  ▼
+                                  Independent Gate (Phase6Shadow.gs)
+                            (AUTONOMOUS_MODE=true promotes verified PASS only; fail-closed)
+                                                  │
+                                                  ▼
+                                  queueApprovedDrafts() ──► Content Queue
+                                                  │
+                                                  ▼
+                          pushApprovedQueueToBuffer()  (Buffer GraphQL: https://api.buffer.com)
+                            • Free-plan 10-post queue cap
+                            • No blind retry on ambiguous mutation 5xx / timeouts
+                            • Snapshot reconciliation + Text Hash dedup
+                                                  │
+                                                  ▼
+                                  syncBufferStatuses() ──► Posted
 ```
 
----
+## Key Features
 
-## Setup Instructions
+- **Dual content engine:** Source-grounded tech news ideas (`generatePostIdeas`) alongside RSS-free original questions, tech opinions, networking posts, CS observations, and subtle developer humour (`generateOriginalPostIdeas`).
+- **Strict factual & safety safeguards:**
+  - Independent `Phase6Shadow.gs` gate with fail-closed behavior if validators are missing.
+  - Multi-passage evidence verification, quantity/unit/entity binding, negation and contradiction checks.
+  - Unverified first-person framing (`I spent`, `I built`, `I tested`, `we migrated`, etc.), fabricated statistics, sweeping non-numeric claims, hashtags, hype filler, and engagement bait are blocked.
+  - Manual editorial overrides (`Manual Override`, `Rejected`, `Needs Edit`) are always preserved.
+- **Buffer Free-plan GraphQL integration:**
+  - Uses `https://api.buffer.com` with Bearer authentication stored strictly in Apps Script Script Properties.
+  - Enforces the 10-post queue limit, paused-queue deferral, duplicate blocking, and safe ambiguous-timeout recovery (checks Buffer snapshot before retrying mutations).
+- **₹0 Operating Cost:** Built exclusively on Google Sheets, Google Apps Script, Gemini Free Tier, and Buffer Free Plan.
 
-### 1. Create a Google Sheet
-1. Create a blank Google Sheet in Google Drive (or open an existing one).
-2. *(Optional if running standalone)* Copy its Spreadsheet ID from the URL (`https://docs.google.com/spreadsheets/d/<SPREADSHEET_ID>/edit`). If you bind the Apps Script directly to the sheet via **Extensions → Apps Script**, `getSpreadsheet_()` automatically detects the active spreadsheet without needing `SPREADSHEET_ID`.
+## Repository Structure
 
-### 2. Google Apps Script Deployment
+| File | Purpose |
+|---|---|
+| `src/Code.gs` | Pipeline orchestration, triggers, `AUTONOMOUS_MODE` switch, RSS/idea/draft/queue/sync entrypoints |
+| `src/EditorialAndBuffer.gs` | Editorial scoring, X-weighted length counter, factual & style validators, Gemini & Buffer GraphQL clients |
+| `src/Helpers.gs` | Sheet schema sync, locking, URL canonicalization, XML parsing, logging, secret redaction |
+| `src/Phase6Shadow.gs` | Independent shadow/autonomous approval gate |
+| `src/Tests.gs` | Built-in Apps Script unit tests (`runAllTests()`, 55 assertions) |
+| `src/appsscript.json` | Apps Script V8 manifest (`timeZone: Asia/Kolkata`) |
+| `tests/run_tests.js` | Offline Node.js test harness (unit + integration + evidence-pair checks) |
 
-#### Option A — Container-Bound Setup (Apps Script Web Editor)
-1. In your Google Sheet, open **Extensions → Apps Script**.
-2. Open **Project Settings** and check **Show "appsscript.json" manifest file in editor** (optional, or verify V8 runtime is enabled).
-3. Copy the contents of each file from `src/` into matching files in the editor:
-   - `Code.gs`
-   - `Helpers.gs`
-   - `EditorialAndBuffer.gs`
-   - `Tests.gs`
-   - `appsscript.json` (adjust `"timeZone"` to your local IANA timezone, e.g., `"Asia/Kolkata"` or `"America/New_York"`).
-4. Save the project (**Ctrl+S**).
-5. Select **`setupAutomation`** from the function dropdown and click **Run** (approve the requested spreadsheet, external request, and trigger permissions once).
-6. Select **`addRSSSources`** and click **Run** to populate the starter feeds in `Sources` (you can customize feeds directly in the `Sources` tab afterward).
+## Setup & Deployment
 
-#### Option B — `clasp` CLI Deployment
-1. Enable the Google Apps Script API at `https://script.google.com/home/usersettings`.
-2. Copy `.clasp.json.example` to `.clasp.json` (never commit `.clasp.json`) and replace `YOUR_GOOGLE_APPS_SCRIPT_ID` with your project's Script ID:
+1. **Create a Google Sheet** and bind an Apps Script project (or set `SPREADSHEET_ID` in Script Properties).
+2. **Deploy with `clasp` (or paste `src/*.gs` manually):**
    ```bash
-   cp .clasp.json.example .clasp.json
-   npx @google/clasp login
-   npx @google/clasp push
+   npm install -g @google/clasp
+   clasp login
+   cp .clasp.json.example .clasp.json   # set your scriptId
+   clasp push
    ```
-3. Run `setupAutomation()` and `addRSSSources()` once from the Apps Script editor or custom **X Automations** menu in Google Sheets.
+3. **Configure Script Properties** (*Project Settings → Script Properties* — never store keys in code or sheet cells):
+   | Property | Required | Description |
+   |---|---|---|
+   | `GEMINI_API_KEY` | Yes | Free-tier API key from Google AI Studio |
+   | `GEMINI_MODEL` | Optional | Defaults to `gemini-3.5-flash-lite` |
+   | `BUFFER_API_KEY` | Yes (for queueing) | API key from Buffer *Settings → API* |
+   | `BUFFER_ORG_ID` | Auto | Populated by `discoverBufferChannels()` |
+   | `BUFFER_CHANNEL_ID` | Auto | Populated by `discoverBufferChannels()` |
+   | `SPREADSHEET_ID` | Optional | Required only if standalone (not bound to a Sheet) |
+   | `AUTONOMOUS_MODE` | Optional | `"true"` to enable autonomous approval; defaults to `false` |
+4. **Initialize sheets & sources:** Run `setupAutomation()`, then `addRSSSources()`.
+5. **Verify tests & Buffer connection:** Run `runAllTests()` (expects `55/55 passed`), then `discoverBufferChannels()`.
 
----
+## Scheduling Configuration
 
-## Script Properties Configuration
+Running `installTriggers()` installs **3 time-based triggers**:
 
-All credentials and optional configuration are stored in **Apps Script → Project Settings → Script Properties**—never in spreadsheet cells or source files:
+| Function | Interval | Purpose |
+|---|---|---|
+| `runResearchAndScreen` | Every 6 hours | Fetch RSS feeds (7-day window, 15/source) & run editorial screening |
+| `runIdeaAndDraftCycle` | Every 6 hours | Generate news + RSS-free original ideas and drafts |
+| `runBufferQueueAndSync` | Every 4 hours | Queue approved drafts, reconcile `Posted` statuses, push to Buffer |
 
-| Property Key | Required | Description |
-| --- | --- | --- |
-| `SPREADSHEET_ID` | Optional (if container-bound) | Target Google Spreadsheet ID (overrides `getActiveSpreadsheet()`). |
-| `ACCOUNT_HANDLE` | Optional | Handle/persona label used in AI prompts (e.g., `@your_handle`). |
-| `GEMINI_API_KEY` | Optional (needed for AI ideas/drafts) | Free-tier API key from [Google AI Studio](https://aistudio.google.com/). |
-| `GEMINI_MODEL` | Optional | Override Gemini model ID (defaults to `gemini-4-hydrogen`). |
-| `BUFFER_API_KEY` | Required for Phase 7 publishing | Personal API key generated in Buffer **Settings → API**. |
-| `BUFFER_ORG_ID` | Auto-populated | Cached automatically by `discoverBufferChannels()`. |
-| `BUFFER_CHANNEL_ID` | Auto-populated | Connected X/Twitter Buffer channel ID cached by `discoverBufferChannels()`. |
+Buffer posting schedule configured for **`Asia/Kolkata` (IST)** across 6 daily slots (never forcing weak content to fill empty slots):
+`08:08`, `10:10`, `12:12`, `17:05`, `19:07`, `21:09`.
 
----
+## Dependencies & Limits
 
-## Gemini API Configuration (Zero-Cost Free Tier)
+- **Runtime:** Google Apps Script V8 (no external npm runtime dependencies).
+- **Local tests:** Node.js (`npm test`).
+- **Gemini Free Tier:** Used for idea & draft generation (`responseMimeType: "application/json"`).
+- **Buffer Free Plan:** 1 connected X channel, 10 queued posts max, GraphQL API included.
 
-1. Sign in to [Google AI Studio](https://aistudio.google.com/) and create an API key on a project without paid billing attached (availability depends on your Google account region).
-2. Add the key in Apps Script **Project Settings → Script Properties** under `GEMINI_API_KEY`.
-3. **Important Free-Tier Trade-offs:**
-   - Free-tier usage enforces strict RPM, TPM, and RPD limits (hitting limits returns HTTP `429`, which the script retries safely with backoff and stops batching cleanly).
-   - Under Google AI Studio's free tier, prompts and outputs may be reviewed and used by Google to improve its products—only public RSS headlines/URLs and public social drafts should be sent, never secrets or private data.
-4. **Without `GEMINI_API_KEY`:** `generatePostIdeas()` transparently writes `Needs Angle` manual scaffolds (`Generation Method: Manual Scaffold (No GEMINI_API_KEY)`) and `generateDrafts()` skips AI drafting cleanly without fabricating AI output.
+## Security
 
----
-
-## Buffer API Integration
-
-This project integrates with Buffer's current **GraphQL API** (`https://api.buffer.com`), replacing Buffer's deprecated REST v1 endpoints.
-
-1. Connect your X account inside [Buffer](https://buffer.com/).
-2. Generate a **Personal API Key** under **Buffer → Settings → API**.
-3. Store the token in Apps Script **Script Properties** as `BUFFER_API_KEY`.
-4. Run **`discoverBufferChannels()`** once (from the editor or Sheets menu **X Automations → Discover Buffer X Channel**) to auto-discover and cache `BUFFER_ORG_ID` and `BUFFER_CHANNEL_ID`.
-
-### Free Plan Limits Handled Automatically
-- **Active queue capacity:** Buffer Free accounts support up to **10 scheduled posts per channel at a time**. `pushApprovedQueueToBuffer()` fetches active `scheduled` posts first and defers excess items as `Queue Full Deferred` rather than failing or dropping drafts.
-- **API rate limits:** Buffer Free organizations share **150 requests / 15 min**, **600 requests / 24 hr**, and **1,000 requests / 30 days per channel** (up to 3,000 across 3 channels). `fetchBufferSnapshot_()` combines channel state, scheduled queue count, and sent/error sync into a single GraphQL call per cycle.
-
----
-
-## Security & Privacy Design
-
-- **No hardcoded credentials or IDs:** All API tokens and optional sheet IDs reside exclusively in `PropertiesService.getScriptProperties()`.
-- **Least-privilege OAuth scopes:** `src/appsscript.json` requests only `spreadsheets`, `script.external_request`, and `script.scriptapp`.
-- **Log redaction:** `redactSecrets_()` strips `Bearer ...`, `x-goog-api-key=...`, and `AIza...` patterns before writing entries to `Run Logs`.
-- **GraphQL variable parameterization:** Post text is always passed via GraphQL `$text` variables rather than string interpolation.
-- **Git hygiene:** `.gitignore` blocks `.clasp.json`, `.clasprc.json`, `.env*`, and `*.csv` exports from being committed.
-
----
-
-## Running Tests
-
-### 1. Local Node.js Test Suite (Offline, Zero External Dependencies)
-Runs all `src/Tests.gs` unit/regression assertions plus end-to-end mocked pipeline integration tests (RSS failures, invalid/old dates, URL canonicalization, verified 301 redirect dedup, manual override protection, draft style validation, approval restrictions, Buffer 10-post queue limit, duplicate blocking, and status sync):
-
-```bash
-npm test
-```
-
-### 2. Live Google Apps Script Verification
-Inside the Apps Script editor (or Sheets menu **X Automations → Run Automated Test Suite**), select **`runAllTests`** and click **Run**. Check the Execution Log or `Run Logs` sheet for `Tests: 38/38 passed, 0 failed.`
-
----
+- Credentials live exclusively in Apps Script Script Properties and are redacted from error logs.
+- No secrets, OAuth tokens, spreadsheet IDs, Buffer IDs, or private drafts are tracked in this repository.
 
 ## License
 
-Licensed under the **MIT License** — see [`LICENSE`](./LICENSE).
+MIT License — © 2026 Satyamaxxing.

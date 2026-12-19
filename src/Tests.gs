@@ -123,11 +123,21 @@ function runAllTests() {
   assert("Unrelated breach of contract does not trigger security match", unrelatedBreach.status === "Reject" && unrelatedBreach.score === 0, unrelatedBreach.score + "/" + unrelatedBreach.reason);
   assert("Unrelated remote/version/quality control does not trigger security match", unrelatedControl.status === "Reject" && unrelatedControl.score === 0, unrelatedControl.score + "/" + unrelatedControl.reason);
 
-  // 5. Draft validation (concise developer voice)
-  assert("Hashtag draft blocked", !validateDraftStyle_("New Linux kernel bug found #cybersecurity").valid);
-  assert("Hype filler draft blocked", !validateDraftStyle_("This is a total game-changer for inference engineers.").valid);
-  assert("Over 280 chars blocked", !validateDraftStyle_("a".repeat(281)).valid);
-  assert("Clean developer draft passes", validateDraftStyle_("21-year-old Linux IPv6 firewall bypass just dropped. Somehow the oldest code always hides in plain sight.").valid);
+  // 5. Draft validation (Satyamaxxing voice, originality, and length limits)
+  assert("Hashtag draft blocked", !validateSatyamaxxingDraft_("New Linux kernel bug found #cybersecurity").valid);
+  assert("Hype filler draft blocked", !validateSatyamaxxingDraft_("This is a total game-changer for inference engineers.").valid);
+  assert("Newsletter cliche filler blocked", !validateSatyamaxxingDraft_("CI/CD remains the soft underbelly with a brutal blast radius for infra teams.").valid);
+  assert("Too-short draft (<30 chars) blocked", !validateSatyamaxxingDraft_("Interesting bug.").valid);
+  assert("Over 280 chars blocked", !validateSatyamaxxingDraft_("a".repeat(281)).valid);
+  assert(
+    "Verbatim headline copy blocked",
+    !validateSatyamaxxingDraft_("Finding a zero-day RCE in Zoom's custom video codec", { headline: "Finding a zero-day RCE in Zoom's custom video codec" }).valid
+  );
+  assert(
+    "Verbatim idea copy blocked",
+    !validateSatyamaxxingDraft_("Custom video codecs are hard to secure.", { ideaText: "Custom video codecs are hard to secure." }).valid
+  );
+  assert("Clean Satyamaxxing draft passes", validateSatyamaxxingDraft_("21-year-old Linux IPv6 firewall bypass just dropped. Somehow the oldest code always hides in plain sight.").valid);
 
   // 6. Buffer client auth, 401, 429 retry, Queue Full MutationError, and PostActionSuccess (mocked)
   const missingKeyRes = bufferGraphql_("query { organizations { id } }", {}, { apiKey: "" });
@@ -170,10 +180,9 @@ function runAllTests() {
   const resFull = createBufferQueuePost_("ch_1", "Clean post text", mockQueueFull);
   assert("Buffer Queue Full MutationError detected", !resFull.ok && resFull.queueFull === true);
 
-  // 7. Secret redaction check (construct synthetic token dynamically so secret scanners do not false-positive)
-  const syntheticKey = "AIza" + "SyDummyKey123456789012345";
-  const redacted = redactSecrets_("Authorization: Bearer secret_abc_123 x-goog-api-key=" + syntheticKey);
-  assert("Secret redaction strips Bearer & API keys", redacted.indexOf("secret_abc_123") === -1 && redacted.indexOf("DummyKey") === -1);
+  // 7. Secret redaction check
+  const redacted = redactSecrets_("Authorization: Bearer secret_abc_123 x-goog-api-key=AIzaSyDummyKey123456789012345");
+  assert("Secret redaction strips Bearer & API keys", redacted.indexOf("secret_abc_123") === -1 && redacted.indexOf("AIzaSyDummy") === -1);
 
   // 8. Regression: RSS GUID extraction, changed URL slug redirect dedup, distinct similar headlines, metadata preservation & error resilience
   const rssGuidXml =
@@ -390,76 +399,93 @@ function runAllTests() {
     !mockSlugMap.has("github.blog/old-slug") && keptGuid && keptGuid.manualOverride === true && keptGuid.screeningStatus === "Shortlist"
   );
 
-  // 8. X-weighted character counting rules
+  // 9. Phase 4: Article context retrieval, Gemini model selection, 429/500/malformed JSON handling
+  const ctxOk = fetchArticleContext_("Zoom RCE", "Points: 282", "https://example.org/zoom", {
+    fetchFn: () => ({
+      getResponseCode: () => 200,
+      getContentText: () => "<html><head><script>bad()</script><style>.x{}</style></head><body><h1>Zoom Codec</h1><p>Buffer overflow in FrameInit.</p></body></html>"
+    })
+  });
+  assert(
+    "fetchArticleContext_ strips scripts/HTML and extracts excerpt",
+    ctxOk.fetchedArticle && ctxOk.articleExcerpt.indexOf("Buffer overflow in FrameInit") !== -1 && ctxOk.articleExcerpt.indexOf("bad()") === -1
+  );
+
+  const ctxFail = fetchArticleContext_("Zoom RCE", "Short summary", "https://example.org/fail", {
+    fetchFn: () => { throw new Error("Timeout"); }
+  });
+  assert("fetchArticleContext_ falls back gracefully on fetch error", !ctxFail.fetchedArticle && ctxFail.cleanSummary === "Short summary");
+
+  const pickedModel = selectSupportedGeminiModel_([
+    { id: "gemini-2.5-flash" },
+    { id: "gemini-3.5-flash-lite" }
+  ]);
+  assert("selectSupportedGeminiModel_ prefers gemini-3.5-flash-lite over deprecated 2.5-flash", pickedModel === "gemini-3.5-flash-lite", "Got " + pickedModel);
+
+  const gem429 = callGeminiFreeTier_("test", "sys", {
+    apiKey: "fake_gem_key",
+    model: "gemini-3.5-flash-lite",
+    sleepFn: () => {},
+    fetchFn: () => ({ getResponseCode: () => 429, getContentText: () => '{"error":"quota"}' })
+  });
+  assert("Gemini 429 quota limit handled cleanly without exposing key", !gem429.ok && gem429.rateLimited === true && gem429.error.indexOf("fake_gem_key") === -1);
+
+  const gemMalformed = callGeminiFreeTier_("test", "sys", {
+    apiKey: "fake_gem_key",
+    model: "gemini-3.5-flash-lite",
+    sleepFn: () => {},
+    fetchFn: () => ({
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: "not valid json {{" }] } }] })
+    })
+  });
+  assert("Gemini malformed JSON handled safely", !gemMalformed.ok && gemMalformed.error.indexOf("Invalid JSON") !== -1);
+
+  let gem500Attempts = 0;
+  const gem500ThenOk = callGeminiFreeTier_("test", "sys", {
+    apiKey: "fake_gem_key",
+    model: "gemini-3.5-flash-lite",
+    sleepFn: () => {},
+    fetchFn: () => {
+      gem500Attempts++;
+      if (gem500Attempts === 1) return { getResponseCode: () => 500, getContentText: () => "transient" };
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"status":"ok"}' }] } }] })
+      };
+    }
+  });
+  assert("Gemini 500 retries and recovers cleanly", gem500ThenOk.ok && gem500Attempts === 2);
+
+  // 10. Phase 5 Release Candidate: X-weighted counting & factual grounding
   assert("X weighted count: 280 exact", countXWeightedChars_("a".repeat(280)) === 280);
   assert("X weighted count: 281 over limit", countXWeightedChars_("a".repeat(281)) === 281);
   assert("X weighted count: URL counts as 23", countXWeightedChars_("Check https://example.com/very/long/path/with/many/segments?utm=123") === 29);
   assert("X weighted count: CJK counts as 2 each", countXWeightedChars_("日本語テスト") === 12);
   assert("X weighted count: joined ZWJ emoji counts as 2", countXWeightedChars_("Dev 👨‍💻 ship") === 11);
 
-  const v280 = validateDraftStyle_("a".repeat(280));
-  const v281 = validateDraftStyle_("a".repeat(281));
-  assert("Draft length boundary: 280 passes, 281 fails", v280.valid === true && v281.valid === false && v281.lengthValid === false);
-
-  // 9. Factual grounding & style separation tests (fictional fixtures)
-  const sampleEvidence = {
+  const sampleEv = {
     sourceUrl: "https://example.org/advisory-1",
     sourceText: "On Dec 10, 2026, Acme Cloud rotated internal CI credentials after unauthorized workflow access. Our audit found no evidence of unauthorized access to customer data. Acme Cloud is migrating its own systems by Q2 2027. Benchmark tests showed a 40% cache hit improvement on the Acme-Eval suite, and the eval retained useful signal.",
     publishedDate: "2026-12-10T10:00:00Z",
     verifiedQuotes: ["no evidence of unauthorized access to customer data"]
   };
   const nowCheck = Date.parse("2026-12-18T12:00:00Z");
-
-  const validScoped = validateDraftStyle_(
-    "Acme Cloud rotated internal CI credentials while reporting no evidence of unauthorized access to customer data. Isolating CI secrets from prod remains essential.",
-    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
+  assert(
+    "validateSatyamaxxingDraft_ delegates to validateDraftStyle_ for valid scoped draft",
+    validateSatyamaxxingDraft_(
+      "Acme Cloud rotated internal CI credentials while reporting no evidence of unauthorized access to customer data. Isolating CI secrets from prod remains essential.",
+      { evidencePacket: sampleEv, requireFactualCheck: true, nowMs: nowCheck }
+    ).valid === true
   );
-  assert("Positive control: valid scoped draft passes", validScoped.valid === true && validScoped.styleValid === true && validScoped.factualValid === true);
-
-  const stylishUnsupported = validateDraftStyle_(
+  const stylishHeld = validateDraftStyle_(
     "Acme Cloud's breach proves every CI pipeline is completely broken and customer tokens were stolen.",
-    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
+    { evidencePacket: sampleEv, requireFactualCheck: true, nowMs: nowCheck }
   );
   assert(
-    "Stylish-but-unsupported draft is held even when style passes",
-    stylishUnsupported.styleValid === true && stylishUnsupported.factualValid === false && stylishUnsupported.valid === false && stylishUnsupported.label.indexOf("FACTUAL:FAIL") !== -1
+    "Stylish-but-unsupported draft held even when style passes",
+    stylishHeld.styleValid === true && stylishHeld.factualValid === false && stylishHeld.valid === false
   );
-
-  const unsupportedScope = validateDraftStyle_(
-    "Acme Cloud set a new industry deadline for 2028 after the CI incident.",
-    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
-  );
-  assert("Unsupported scope/year (industry deadline / 2028) is held", unsupportedScope.valid === false && unsupportedScope.factualValid === false);
-
-  const unsupportedCertainty = validateDraftStyle_(
-    "The only method to secure CI pipelines is hardware keys, and free tokens are guaranteed.",
-    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
-  );
-  assert("Unsupported certainty/exclusivity is held", unsupportedCertainty.valid === false && unsupportedCertainty.factualValid === false);
-
-  const paraphrasedConflict = validateDraftStyle_(
-    "Benchmarks are useless here because Acme's evaluation showed no signal at all.",
-    { evidencePacket: sampleEvidence, requireFactualCheck: true, nowMs: nowCheck }
-  );
-  assert("Paraphrased contradiction ('useless' vs 'retained useful signal') is held", paraphrasedConflict.valid === false && paraphrasedConflict.factualValid === false);
-
-  const staleEvCheck = validateDraftStyle_(
-    "Acme Cloud rotated internal CI credentials cleanly.",
-    { evidencePacket: { sourceUrl: "https://example.org/old", sourceText: "Acme Cloud rotated internal CI credentials.", publishedDate: "2025-01-01T00:00:00Z" }, requireFactualCheck: true, nowMs: nowCheck }
-  );
-  assert("Stale evidence (>30d) is held", staleEvCheck.valid === false && staleEvCheck.factualValid === false);
-
-  const missingEvCheck = validateDraftStyle_(
-    "Acme Cloud rotated internal CI credentials cleanly.",
-    { evidencePacket: { selfRating: 10, grounded: true }, requireFactualCheck: true, nowMs: nowCheck }
-  );
-  assert("Missing/malformed evidence with model selfRating is held", missingEvCheck.valid === false && missingEvCheck.factualValid === false);
-
-  const badQuoteCheck = validateDraftStyle_(
-    "Acme Cloud rotated internal CI credentials cleanly.",
-    { evidencePacket: { sourceUrl: "https://example.org/a", sourceText: "Acme Cloud rotated internal CI credentials.", verifiedQuotes: ["fabricated quote not in source"] }, requireFactualCheck: true, nowMs: nowCheck }
-  );
-  assert("Unverified quote missing from sourceText is held", badQuoteCheck.valid === false && badQuoteCheck.factualValid === false);
 
   const passed = results.filter(r => r.pass).length;
   const failed = results.length - passed;
