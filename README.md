@@ -86,12 +86,12 @@ Running `installTriggers()` installs **3 time-based triggers**:
 
 | Function | Interval | Purpose |
 |---|---|---|
-| `runResearchAndScreen` | Every 6 hours | Fetch RSS feeds (7-day window, 15/source) & run editorial screening |
-| `runIdeaAndDraftCycle` | Every 6 hours | Generate news + RSS-free original ideas and drafts |
-| `runBufferQueueAndSync` | Every 4 hours | Queue approved drafts, reconcile `Posted` statuses, push to Buffer |
+| `runResearchAndScreen` | Every 4 hours | Fetch RSS feeds (7-day window, 15/source) & run editorial screening |
+| `runIdeaAndDraftCycle` | Every 4 hours | Generate news + RSS-free original ideas & drafts (skips if `>= 8` buffered) |
+| `runBufferQueueAndSync` | Every 4 hours | Queue approved drafts, shared single Buffer snapshot sync + push (`<= 800` req/30d) |
 
-Buffer posting schedule configured for **`Asia/Kolkata` (IST)** across 6 daily slots (never forcing weak content to fill empty slots):
-`08:08`, `10:10`, `12:12`, `17:05`, `19:07`, `21:09`.
+Buffer posting schedule configured for **`Asia/Kolkata` (IST)** across 12 daily slots (never forcing weak content to fill empty slots):
+`00:12`, `02:02`, `04:04`, `06:06`, `08:08`, `10:10`, `12:12`, `14:02`, `17:05`, `19:07`, `21:09`, `22:10`.
 
 ## Dependencies & Limits
 

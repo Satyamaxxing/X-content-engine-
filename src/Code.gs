@@ -15,7 +15,7 @@ const PIPELINE_CONFIG = {
   BUFFER_FREE_QUEUE_LIMIT: 10,
   BUFFER_MAX_RETRIES: 3,
   POSTING_TIMEZONE: "Asia/Kolkata",
-  DAILY_POSTING_SLOTS: ["08:08", "10:10", "12:12", "17:05", "19:07", "21:09"],
+  DAILY_POSTING_SLOTS: ["00:12", "02:02", "04:04", "06:06", "08:08", "10:10", "12:12", "14:02", "17:05", "19:07", "21:09", "22:10"],
   MAX_POST_CHARS: 280,
   GEMINI_API_BASE: "https://generativelanguage.googleapis.com/v1beta/models/",
   DEFAULT_GEMINI_MODEL: "gemini-3.5-flash-lite",
@@ -1455,7 +1455,9 @@ function pushApprovedQueueToBuffer(deps) {
       return { pushed: 0, deferred: 0, failed: pendingRows.length, error: ctx.error };
     }
 
-    const snapshot = fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
+    const snapshot = (deps && deps.snapshot && deps.snapshot.ok)
+      ? deps.snapshot
+      : fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
     if (!snapshot.ok) {
       logRun_("pushApprovedQueueToBuffer", "ERROR", 0, pendingRows.length, snapshot.error);
       return { pushed: 0, deferred: 0, failed: pendingRows.length, error: snapshot.error };
@@ -1616,7 +1618,9 @@ function syncBufferStatuses(deps) {
       return { published: 0, errors: queuedRows.length, error: ctx.error };
     }
 
-    const snapshot = fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
+    const snapshot = (deps && deps.snapshot && deps.snapshot.ok)
+      ? deps.snapshot
+      : fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
     if (!snapshot.ok) {
       logRun_("syncBufferStatuses", "ERROR", 0, queuedRows.length, snapshot.error);
       return { published: 0, errors: queuedRows.length, error: snapshot.error };
@@ -1677,24 +1681,63 @@ function runResearchAndScreen() {
 }
 
 function runIdeaAndDraftCycle(deps) {
+  // Gemini quota guard: skip new generation when >= 8 approved/pending drafts are already buffered.
+  const draftsSheet = getRequiredSheet_("Drafts");
+  const queueSheet = getRequiredSheet_("Content Queue");
+  const bufferedDrafts = readSheetRecords_(draftsSheet).records.filter(r => {
+    const st = String(r.get("Status") || "").trim();
+    return st === "Approved" || st === "Pending Review";
+  }).length;
+  const bufferedQueue = readSheetRecords_(queueSheet).records.filter(r => {
+    const st = String(r.get("Status") || "").trim();
+    return st === "Ready to Queue" || st === "Retry Pending" || st === "Queue Full Deferred";
+  }).length;
+  if (bufferedDrafts + bufferedQueue >= 8 && !(deps && deps.forceGenerate)) {
+    logRun_("runIdeaAndDraftCycle", "SKIPPED", 0, 0, "Backlog healthy (" + (bufferedDrafts + bufferedQueue) + " buffered); skipped Gemini calls.");
+    return { skipped: true, buffered: bufferedDrafts + bufferedQueue };
+  }
   const newsRes = generatePostIdeas(deps);
   const origRes = generateOriginalPostIdeas(deps);
   const draftRes = generateDrafts(deps);
   return { newsIdeas: newsRes, originalIdeas: origRes, drafts: draftRes };
 }
 
-function runBufferQueueAndSync() {
+function runBufferQueueAndSync(deps) {
   queueApprovedDrafts();
-  syncBufferStatuses();
-  pushApprovedQueueToBuffer();
+  // Shared snapshot optimization: fetch Buffer snapshot ONCE per run instead of twice (0 reads if idle).
+  const queueSheet = getRequiredSheet_("Content Queue");
+  const queueRecords = readSheetRecords_(queueSheet).records;
+  const needsSync = queueRecords.some(r => String(r.get("Status") || "").trim() === "Queued in Buffer" && String(r.get("Buffer Post ID") || "").trim() !== "");
+  const needsPush = queueRecords.some(r => {
+    const st = String(r.get("Status") || "").trim();
+    return st === "Ready to Queue" || st === "Retry Pending" || st === "Queue Full Deferred";
+  });
+  if (!needsSync && !needsPush) {
+    logRun_("runBufferQueueAndSync", "OK", 0, 0, "Idle queue — 0 Buffer API calls used.");
+    return { published: 0, pushed: 0, deferred: 0, failed: 0, apiReads: 0 };
+  }
+  const ctx = getOrDiscoverBufferContext_(deps);
+  if (!ctx.ok) {
+    logRun_("runBufferQueueAndSync", "ERROR", 0, 1, ctx.error);
+    return { error: ctx.error };
+  }
+  const snapshot = fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
+  if (!snapshot.ok) {
+    logRun_("runBufferQueueAndSync", "ERROR", 0, 1, snapshot.error);
+    return { error: snapshot.error };
+  }
+  const sharedDeps = Object.assign({}, deps || {}, { snapshot: snapshot, orgId: ctx.orgId, channelId: ctx.channelId });
+  const syncRes = needsSync ? syncBufferStatuses(sharedDeps) : { published: 0, errors: 0 };
+  const pushRes = needsPush ? pushApprovedQueueToBuffer(sharedDeps) : { pushed: 0, deferred: 0, failed: 0 };
+  return { sync: syncRes, push: pushRes, apiReads: 1 };
 }
 
 function installTriggers() {
   removeAutomationTriggers();
-  ScriptApp.newTrigger("runResearchAndScreen").timeBased().everyHours(6).create();
-  ScriptApp.newTrigger("runIdeaAndDraftCycle").timeBased().everyHours(6).create();
+  ScriptApp.newTrigger("runResearchAndScreen").timeBased().everyHours(4).create();
+  ScriptApp.newTrigger("runIdeaAndDraftCycle").timeBased().everyHours(4).create();
   ScriptApp.newTrigger("runBufferQueueAndSync").timeBased().everyHours(4).create();
-  logRun_("installTriggers", "OK", 3, 0, "Installed 6h research+screen, 6h idea+draft, and 4h buffer queue/sync triggers.");
+  logRun_("installTriggers", "OK", 3, 0, "Installed 4h research+screen, 4h idea+draft, and 4h buffer queue/sync triggers (shared-snapshot <=800 req/30d).");
 }
 
 function removeAutomationTriggers() {
