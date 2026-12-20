@@ -13,6 +13,8 @@ const PIPELINE_CONFIG = {
   REDIRECT_WINDOW_MS: 48 * 60 * 60 * 1000,
   BUFFER_API_URL: "https://api.buffer.com",
   BUFFER_FREE_QUEUE_LIMIT: 10,
+  QUEUE_MIN_TARGET: 4,
+  QUEUE_MAX_TARGET: 6,
   BUFFER_MAX_RETRIES: 3,
   POSTING_TIMEZONE: "Asia/Kolkata",
   DAILY_POSTING_SLOTS: ["00:12", "02:02", "04:04", "06:06", "08:08", "10:10", "12:12", "14:02", "17:05", "19:07", "21:09", "22:10"],
@@ -22,7 +24,7 @@ const PIPELINE_CONFIG = {
   MAX_LOG_ROWS: 500,
   MAX_IDEAS_PER_RUN: 10,
   MAX_DRAFTS_PER_RUN: 10,
-  MAX_BUFFER_PUSH_PER_RUN: 5
+  MAX_BUFFER_PUSH_PER_RUN: 6
 };
 
 const SCRIPT_PROP_KEYS = {
@@ -915,7 +917,7 @@ function generateOriginalPostIdeas(deps) {
     });
 
     const systemPrompt =
-      "Generate 2 distinct, RSS-free original X post ideas for @Satyamaxxing (a CS student/developer building projects in public on a $0 budget). " +
+      "Generate 4 distinct, RSS-free original X post ideas for @Satyamaxxing (a CS student/developer building projects in public on a $0 budget). " +
       "Voice: mostly lowercase with selective CAPS for technical terms/acronyms (AI, API, UI, CS, Git, SQL, etc.), short and conversational (prefer <150 chars). " +
       "Punctuation: natural punctuation—most complete statements end with a period (.), direct questions MUST end with a question mark (?). Only occasionally omit a final period on short casual statements. " +
       "Tone: mix genuine curiosity, intelligent observations, casual conversations, and occasional technically informed humour. Do NOT force sarcasm into every post. Networking posts should genuinely invite replies/connections naturally. " +
@@ -924,10 +926,10 @@ function generateOriginalPostIdeas(deps) {
       'Return strict JSON: {"ideas": [{"idea": string, "angle": string, "whyItMatters": string}]}. ' +
       "Angle must be one of: Technical Question, Tech Opinion, CS Observation, Dev Networking, Building Note.";
 
-    const recentSample = existingTexts.slice(-8).join(" | ");
+    const recentSample = existingTexts.slice(-10).join(" | ");
     const userPrompt =
-      "Create 2 fresh ideas covering different angles (e.g. one short technical question or networking prompt, and one crisp CS/software engineering observation or tech stack opinion). " +
-      "Avoid repeating recent topics: " + (recentSample ? recentSample.slice(0, 600) : "none yet");
+      "Create 4 diverse ideas spanning different angles (e.g. a short technical question, a casual CS networking post, a tech stack opinion, and a software engineering/CS observation). " +
+      "Avoid repeating recent topics: " + (recentSample ? recentSample.slice(0, 700) : "none yet");
 
     const aiRes = callGeminiFreeTier_(userPrompt, systemPrompt, deps);
     if (!aiRes.ok) {
@@ -943,7 +945,7 @@ function generateOriginalPostIdeas(deps) {
 
     let generated = 0;
     let skipped = 0;
-    const maxOrig = (deps && deps.maxOriginalIdeas) || 2;
+    const maxOrig = (deps && deps.maxOriginalIdeas) || 4;
 
     for (let i = 0; i < rawIdeas.length && generated < maxOrig; i++) {
       const item = rawIdeas[i] || {};
@@ -1122,10 +1124,10 @@ function generateDrafts(deps) {
 
       const sourceBody = (evidencePacket && (evidencePacket.sourceText || (Array.isArray(evidencePacket.passages) ? evidencePacket.passages.join(" ") : ""))) || "";
       let basePrompt = isOriginal
-        ? "Original RSS-free post direction: " + ideaText +
+        ? "Original RSS-free post direction (do NOT copy or repeat this wording verbatim): " + ideaText +
           "\nAngle: " + angle +
-          "\nRules: Write a crisp, conversational tweet with zero statistics, zero percentages, zero benchmarks, zero news claims, and zero fabricated personal experiences."
-        : "Proposed angle (unverified): " + ideaText +
+          "\nRules: Independently rephrase this direction into a fresh, distinct tweet with DIFFERENT wording and sentence structure. Keep zero statistics, zero percentages, zero benchmarks, zero news claims, and zero fabricated personal experiences."
+        : "Proposed angle (unverified — do NOT copy verbatim, rephrase independently): " + ideaText +
           "\nAngle: " + angle +
           "\nSource Headline: " + headline +
           "\nWhy it Matters: " + String(ideaRec.get("Why it Matters") || "") +
@@ -1201,22 +1203,41 @@ function generateDrafts(deps) {
         );
       };
       let draftGate = runDraftGate(candidateText);
-      const needsStyleRewrite = !!(draftGate && draftGate.facts === "PASS" && draftGate.style === "HOLD");
+      let needsStyleRewrite = !!(draftGate && draftGate.facts === "PASS" && draftGate.style === "HOLD");
 
-      // Controlled SINGLE rewrite: if validation failed OR (facts PASS and style HOLD).
-      if (!check.valid || needsStyleRewrite) {
+      // Controlled corrective rewrites (max 2) for AI-held drafts; never weakens validators or overrides manual edits.
+      for (let rewriteAttempt = 0; rewriteAttempt < 2 && (!check.valid || needsStyleRewrite); rewriteAttempt++) {
         sleepFn(500);
-        const rewriteReason = needsStyleRewrite
-          ? "Facts passed, but editorial/style check held (" + draftGate.reasons.join(", ") + "). Keep every verified fact, benchmark, baseline, and qualifier verbatim—just add one crisp, natural developer takeaway without forced punchlines."
-          : "Previous draft failed checks (" + check.label + "). Rewrite concisely within 280 weighted chars, grounded strictly in the retrieved source.";
-        const retryPrompt = basePrompt + "\n" + rewriteReason;
+        const repeatedVerbatim = /verbatim/i.test(check.label || "");
+        const rewriteReason = repeatedVerbatim
+          ? "Your previous draft repeated the raw idea or headline verbatim (\"" + candidateText + "\"). Rewrite it using completely different phrasing and sentence structure while keeping the same core point."
+          : (needsStyleRewrite
+              ? "Facts passed, but editorial/style check held (" + draftGate.reasons.join(", ") + "). Keep every verified fact, benchmark, baseline, and qualifier verbatim—just add one crisp, natural developer takeaway without forced punchlines."
+              : "Previous draft failed checks (" + check.label + "). Rewrite concisely within 280 weighted chars using fresh wording, grounded strictly in the retrieved source (or zero stats/claims if RSS-free).");
+        const retryPrompt = basePrompt + "\nPrevious attempt: " + candidateText + "\n" + rewriteReason;
         geminiCalls++;
         const retryRes = callGeminiFreeTier_(retryPrompt, systemPrompt, deps || fetchFn);
-        if (retryRes.ok && retryRes.json && retryRes.json.postText) {
-          candidateText = String(retryRes.json.postText).trim();
-          check = validateDraftStyle_(candidateText, checkOpts);
-          draftGate = runDraftGate(candidateText);
+        if (!retryRes.ok || !retryRes.json || !retryRes.json.postText) break;
+        candidateText = String(retryRes.json.postText).trim();
+        if (isOriginal && !/\?/.test(candidateText) && (angle === "Technical Question" || /^(?:how|what|why|when|where|which|who|do|does|did|is|are|can|should|would|have)\b/i.test(candidateText))) {
+          candidateText = candidateText.replace(/[.!]+$/, "") + "?";
         }
+        check = validateDraftStyle_(candidateText, checkOpts);
+        if (isOriginal && (origStatRe.test(candidateText) || origClaimRe.test(candidateText))) {
+          check = {
+            valid: false,
+            styleValid: check.styleValid,
+            lengthValid: check.lengthValid,
+            factualValid: false,
+            charCount: check.weightedCharCount,
+            weightedCharCount: check.weightedCharCount,
+            issues: check.issues.concat(["Unsupported factual/numeric claim in original post"]),
+            holdReason: "Unsupported factual/numeric claim in original post",
+            label: "FAIL: FACTUAL:FAIL(Unsupported claim/stat blocked in RSS-free original post)"
+          };
+        }
+        draftGate = runDraftGate(candidateText);
+        needsStyleRewrite = !!(draftGate && draftGate.facts === "PASS" && draftGate.style === "HOLD");
       }
 
       const candHash = simpleHash_(normalizeTextForHash_(candidateText));
@@ -1555,6 +1576,12 @@ function pushApprovedQueueToBuffer(deps) {
           setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Scheduled Date", new Date(createRes.post.dueAt));
         }
         knownTextHashes[textHash] = true;
+        if (snapshot && Array.isArray(snapshot.scheduledPosts)) {
+          snapshot.scheduledPosts.push(createRes.post);
+        }
+        if (snapshot && Array.isArray(snapshot.allPosts)) {
+          snapshot.allPosts.push(createRes.post);
+        }
         availableSlots--;
         pushed++;
       } else if (createRes.queueFull) {
@@ -1682,31 +1709,53 @@ function runResearchAndScreen() {
   screenResearchArticles();
 }
 
-function runIdeaAndDraftCycle(deps) {
-  // Gemini quota guard: skip new generation when >= 8 approved/pending drafts are already buffered.
-  const draftsSheet = getRequiredSheet_("Drafts");
-  const queueSheet = getRequiredSheet_("Content Queue");
-  const bufferedDrafts = readSheetRecords_(draftsSheet).records.filter(r => {
-    const st = String(r.get("Status") || "").trim();
-    return st === "Approved" || st === "Pending Review";
-  }).length;
-  const bufferedQueue = readSheetRecords_(queueSheet).records.filter(r => {
+function getActiveQueueDepth_(queueSheet, draftsSheet, scheduledInBufferCount) {
+  // Strictly EXCLUDES historical Pending Review, Needs Edit, and Rejected drafts.
+  const approvedWaiting = readSheetRecords_(draftsSheet).records.filter(r =>
+    String(r.get("Status") || "").trim() === "Approved"
+  ).length;
+  const pendingQueue = readSheetRecords_(queueSheet).records.filter(r => {
     const st = String(r.get("Status") || "").trim();
     return st === "Ready to Queue" || st === "Retry Pending" || st === "Queue Full Deferred";
   }).length;
-  if (bufferedDrafts + bufferedQueue >= 8 && !(deps && deps.forceGenerate)) {
-    logRun_("runIdeaAndDraftCycle", "SKIPPED", 0, 0, "Backlog healthy (" + (bufferedDrafts + bufferedQueue) + " buffered); skipped Gemini calls.");
-    return { skipped: true, buffered: bufferedDrafts + bufferedQueue };
+  const scheduled = typeof scheduledInBufferCount === "number"
+    ? scheduledInBufferCount
+    : readSheetRecords_(queueSheet).records.filter(r => String(r.get("Status") || "").trim() === "Queued in Buffer").length;
+  return {
+    approvedWaiting: approvedWaiting,
+    pendingQueue: pendingQueue,
+    scheduled: scheduled,
+    total: approvedWaiting + pendingQueue + scheduled
+  };
+}
+
+function runIdeaAndDraftCycle(deps) {
+  const draftsSheet = getRequiredSheet_("Drafts");
+  const queueSheet = getRequiredSheet_("Content Queue");
+  const scheduledCount = (deps && deps.snapshot && deps.snapshot.ok) ? deps.snapshot.scheduledPosts.length : undefined;
+  const depth = getActiveQueueDepth_(queueSheet, draftsSheet, scheduledCount);
+  const target = (deps && deps.targetQueue) || PIPELINE_CONFIG.QUEUE_MAX_TARGET;
+  if (depth.total >= target && !(deps && deps.forceGenerate)) {
+    logRun_("runIdeaAndDraftCycle", "SKIPPED", 0, 0, "Rolling queue healthy (" + depth.total + "/" + target + ", scheduled=" + depth.scheduled + "); skipped Gemini calls.");
+    return { skipped: true, depth: depth };
   }
   const newsRes = generatePostIdeas(deps);
   const origRes = generateOriginalPostIdeas(deps);
   const draftRes = generateDrafts(deps);
-  return { newsIdeas: newsRes, originalIdeas: origRes, drafts: draftRes };
+
+  // If still below minimum rolling target (4), generate 1 bounded fresh alternative batch.
+  const after = getActiveQueueDepth_(queueSheet, draftsSheet, scheduledCount);
+  let retryBatch = null;
+  if (after.total < PIPELINE_CONFIG.QUEUE_MIN_TARGET && !(deps && deps.noAlternativeBatch)) {
+    const altOrig = generateOriginalPostIdeas(Object.assign({}, deps || {}, { maxOriginalIdeas: 2 }));
+    const altDrafts = generateDrafts(deps);
+    retryBatch = { originalIdeas: altOrig, drafts: altDrafts };
+  }
+  return { newsIdeas: newsRes, originalIdeas: origRes, drafts: draftRes, alternativeBatch: retryBatch, depthBefore: depth, depthAfter: after };
 }
 
 function runBufferQueueAndSync(deps) {
   queueApprovedDrafts();
-  // Shared snapshot optimization: fetch Buffer snapshot ONCE per run instead of twice (0 reads if idle).
   const queueSheet = getRequiredSheet_("Content Queue");
   const queueRecords = readSheetRecords_(queueSheet).records;
   const needsSync = queueRecords.some(r => String(r.get("Status") || "").trim() === "Queued in Buffer" && String(r.get("Buffer Post ID") || "").trim() !== "");
@@ -1714,7 +1763,7 @@ function runBufferQueueAndSync(deps) {
     const st = String(r.get("Status") || "").trim();
     return st === "Ready to Queue" || st === "Retry Pending" || st === "Queue Full Deferred";
   });
-  if (!needsSync && !needsPush) {
+  if (!needsSync && !needsPush && !(deps && deps.forceSnapshot)) {
     logRun_("runBufferQueueAndSync", "OK", 0, 0, "Idle queue — 0 Buffer API calls used.");
     return { published: 0, pushed: 0, deferred: 0, failed: 0, apiReads: 0 };
   }
@@ -1723,7 +1772,9 @@ function runBufferQueueAndSync(deps) {
     logRun_("runBufferQueueAndSync", "ERROR", 0, 1, ctx.error);
     return { error: ctx.error };
   }
-  const snapshot = fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
+  const snapshot = (deps && deps.snapshot && deps.snapshot.ok)
+    ? deps.snapshot
+    : fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
   if (!snapshot.ok) {
     logRun_("runBufferQueueAndSync", "ERROR", 0, 1, snapshot.error);
     return { error: snapshot.error };
@@ -1731,15 +1782,51 @@ function runBufferQueueAndSync(deps) {
   const sharedDeps = Object.assign({}, deps || {}, { snapshot: snapshot, orgId: ctx.orgId, channelId: ctx.channelId });
   const syncRes = needsSync ? syncBufferStatuses(sharedDeps) : { published: 0, errors: 0 };
   const pushRes = needsPush ? pushApprovedQueueToBuffer(sharedDeps) : { pushed: 0, deferred: 0, failed: 0 };
-  return { sync: syncRes, push: pushRes, apiReads: 1 };
+  return { sync: syncRes, push: pushRes, snapshot: snapshot, apiReads: (deps && deps.snapshot) ? 0 : 1 };
+}
+
+/**
+ * Conflict-free sequential production orchestrator:
+ * 1) Sync & push existing approved posts using ONE shared Buffer snapshot.
+ * 2) If actual Buffer scheduled + waiting count < 4, generate fresh ideas & drafts (with 2 rewrites + 1 alt batch).
+ * 3) Queue & push newly approved posts reusing the SAME snapshot (0 extra Buffer reads).
+ */
+function runFullProductionCycle(deps) {
+  const ctx = getOrDiscoverBufferContext_(deps);
+  let snapshot = null;
+  let sharedDeps = Object.assign({}, deps || {});
+  if (ctx.ok) {
+    snapshot = fetchBufferSnapshot_(ctx.orgId, ctx.channelId, deps);
+    if (snapshot.ok) {
+      sharedDeps.snapshot = snapshot;
+      sharedDeps.orgId = ctx.orgId;
+      sharedDeps.channelId = ctx.channelId;
+    }
+  }
+  const step1 = runBufferQueueAndSync(Object.assign({}, sharedDeps, { forceSnapshot: false }));
+  const draftsSheet = getRequiredSheet_("Drafts");
+  const queueSheet = getRequiredSheet_("Content Queue");
+  const scheduledNow = (snapshot && snapshot.ok) ? snapshot.scheduledPosts.length + ((step1.push && step1.push.pushed) || 0) : undefined;
+  const depth = getActiveQueueDepth_(queueSheet, draftsSheet, scheduledNow);
+  let genRes = null;
+  let step2 = null;
+  if (depth.total < PIPELINE_CONFIG.QUEUE_MIN_TARGET) {
+    genRes = runIdeaAndDraftCycle(sharedDeps);
+    queueApprovedDrafts();
+    if (snapshot && snapshot.ok) {
+      step2 = pushApprovedQueueToBuffer(sharedDeps);
+    }
+  }
+  const summary = "depthStart=" + depth.total + " (sched=" + depth.scheduled + "), gen=" + (genRes ? "RAN" : "SKIPPED") + ", pushed2=" + ((step2 && step2.pushed) || 0);
+  logRun_("runFullProductionCycle", "OK", (step1.push ? step1.push.pushed : 0) + ((step2 && step2.pushed) || 0), 0, summary);
+  return { step1: step1, generation: genRes, step2: step2, summary: summary };
 }
 
 function installTriggers() {
   removeAutomationTriggers();
-  ScriptApp.newTrigger("runResearchAndScreen").timeBased().everyHours(4).create();
-  ScriptApp.newTrigger("runIdeaAndDraftCycle").timeBased().everyHours(4).create();
-  ScriptApp.newTrigger("runBufferQueueAndSync").timeBased().everyHours(4).create();
-  logRun_("installTriggers", "OK", 3, 0, "Installed 4h research+screen, 4h idea+draft, and 4h buffer queue/sync triggers (shared-snapshot <=800 req/30d).");
+  ScriptApp.newTrigger("runResearchAndScreen").timeBased().everyHours(6).create();
+  ScriptApp.newTrigger("runFullProductionCycle").timeBased().everyHours(4).create();
+  logRun_("installTriggers", "OK", 2, 0, "Installed conflict-free triggers: 6h runResearchAndScreen + 4h sequential runFullProductionCycle.");
 }
 
 function removeAutomationTriggers() {
@@ -1747,6 +1834,7 @@ function removeAutomationTriggers() {
     runResearchAndScreen: true,
     runIdeaAndDraftCycle: true,
     runBufferQueueAndSync: true,
+    runFullProductionCycle: true,
     fetchRSSFeeds: true,
     screenResearchArticles: true
   };

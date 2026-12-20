@@ -377,7 +377,7 @@ g.generatePostIdeas({ fetchFn: mockAiFetch, sleepFn: () => {} });
 ideasSheet.getRange(2, 8).setValue('Approved');
 const draftRes = g.generateDrafts({ fetchFn: mockAiFetch, sleepFn: () => {}, nowMs: fixedNow });
 assert.strictEqual(draftRes.generated, 1);
-assert.strictEqual(draftCalls, 2);
+assert.strictEqual(draftCalls, 3);
 
 const draftsSheet = env.ss.getSheetByName('Drafts');
 assert.strictEqual(draftsSheet.getRange(2, 4).getValue(), 'Pending Review');

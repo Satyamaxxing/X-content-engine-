@@ -82,13 +82,12 @@ RSS Sources (5 feeds) ──► Research Inbox ──► Editorial Screening (sc
 
 ## Scheduling Configuration
 
-Running `installTriggers()` installs **3 time-based triggers**:
+Running `installTriggers()` installs **2 conflict-free time-based triggers**:
 
 | Function | Interval | Purpose |
 |---|---|---|
-| `runResearchAndScreen` | Every 4 hours | Fetch RSS feeds (7-day window, 15/source) & run editorial screening |
-| `runIdeaAndDraftCycle` | Every 4 hours | Generate news + RSS-free original ideas & drafts (skips if `>= 8` buffered) |
-| `runBufferQueueAndSync` | Every 4 hours | Queue approved drafts, shared single Buffer snapshot sync + push (`<= 800` req/30d) |
+| `runResearchAndScreen` | Every 6 hours | Fetch RSS feeds (7-day window, 15/source) & run editorial screening |
+| `runFullProductionCycle` | Every 4 hours | Single shared Buffer snapshot → sync/push → if active queue `< 4`, generate fresh news + RSS-free ideas & drafts (2 rewrites + 1 alt batch) → queue & push (excludes historical `Pending Review` / `Needs Edit` / `Rejected` drafts) |
 
 Buffer posting schedule configured for **`Asia/Kolkata` (IST)** across 12 daily slots (never forcing weak content to fill empty slots):
 `00:12`, `02:02`, `04:04`, `06:06`, `08:08`, `10:10`, `12:12`, `14:02`, `17:05`, `19:07`, `21:09`, `22:10`.
