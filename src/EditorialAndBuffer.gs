@@ -616,7 +616,7 @@ function validateDraftStyle_(postText, options) {
     styleIssues.push("Empty post text");
     lengthIssues.push("Empty post text");
   } else {
-    if (weightedCharCount < 20) {
+    if (weightedCharCount < 10) {
       lengthIssues.push("Too short (" + weightedCharCount + " weighted chars)");
     }
     if (weightedCharCount > PIPELINE_CONFIG.MAX_POST_CHARS) {

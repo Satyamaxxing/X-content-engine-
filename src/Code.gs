@@ -88,10 +88,17 @@ function pickWeightedOriginalGenres_(count) {
   return picked;
 }
 
+function pickTargetLengthTier_() {
+  const r = Math.random();
+  if (r < 0.40) return "ultra-short (4–8 words)";
+  if (r < 0.80) return "short (9–15 words)";
+  return "slightly longer (16–25 words)";
+}
+
 function buildDraftSystemPrompt_() {
   return (
     "Write one original, natural X post that feels genuinely interesting, relatable, spontaneous, and hard to scroll past (never copy any reference account). " +
-    "Length & structure: 1–2 short lines (TARGET 35–120 chars, ~75 avg; hard max 280 X-weighted). Use simple everyday English anyone instantly connects with. " +
+    "Length distribution: 40% ultra-short (4–8 words), 40% short (9–15 words), 20% slightly longer (16–25 words). Express thoughts as briefly and naturally as possible—cut filler words, unnecessary explanations, and stretched-out sentences. Hard max 280 X-weighted chars. " +
     "Voice & case: mix sentence case and casual lowercase naturally, ALWAYS capitalizing acronyms/names properly (AI, API, UI, CS, Git, SQL, GPT, Claude, etc.). " +
     "Direct questions MUST end with '?'. Complete statements should end with '.'; only rarely omit the final period on short casual posts. " +
     "Spark & relatability: aim for an instant 'that is SO true' moment, a weirdly specific everyday observation, a fun either/or dilemma, or a question people actually want to answer. Balance simple tech opinions, software preferences, relatable dev moments, and occasional everyday life (coffee, music, productivity, weekends, college life). " +
@@ -777,7 +784,7 @@ function generatePostIdeas(deps) {
 
       const systemPrompt =
         "You are the editorial strategist for a casual, relatable tech X account (never copy reference accounts). " +
-        "Keep ideas simple, conversational, and jargon-light—1–2 short lines (35–120 chars target), mixing sentence case and casual lowercase naturally, with effortless sarcasm only when it fits. " +
+        "Keep ideas simple, conversational, and jargon-light—40% ultra-short (4–8 words), 40% short (9–15 words), 20% slightly longer (16–25 words), zero filler or stretched explanations, mixing sentence case and casual lowercase naturally, with effortless sarcasm only when it fits. " +
         "Avoid excessive technical terminology, academic explanations, forced intellectual takes, repetitive openings, hashtags, engagement bait, fabricated experiences, unsupported stats, or generic memes. " +
         "Use Gen Z slang (lol, lmao, ngl, ngmi, ffs, tbh, lowkey, highkey, fr, imo, idk, istg, rn, kinda, bro, wtf, cooked, wild, sus, legit, bruh) in AT MOST ~40% of casual ideas (max 1 slang word, never repeat across consecutive posts); capitalize AI, API, CS, etc. properly and keep serious news/security grounded. " +
         "Never disguise unsupported factual claims as humour or opinion—stick strictly to verified facts in the provided source context. " +
@@ -953,12 +960,12 @@ function generateOriginalPostIdeas(deps) {
 
     const maxOrig = (deps && deps.maxOriginalIdeas) || 4;
     const chosenGenres = pickWeightedOriginalGenres_(maxOrig);
-    const genrePromptList = chosenGenres.map((g, idx) => (idx + 1) + ". " + g.genre + " (angle: " + g.angle + ")").join("\n");
+    const genrePromptList = chosenGenres.map((g, idx) => (idx + 1) + ". " + g.genre + " (angle: " + g.angle + ", length: " + pickTargetLengthTier_() + ")").join("\n");
 
     const systemPrompt =
       "Generate " + maxOrig + " distinct, RSS-free original X post ideas that feel genuinely interesting, weirdly specific, relatable, and fun to reply to (never copy any reference account). " +
       "Mix: ~75% simple, relatable tech content (opinions, software preferences, dev experiences, light humour, sharp questions, hypotheticals) and ~25% everyday life (coffee, music, productivity, weekends, college life, lifestyle observations). " +
-      "Length: 1–2 short lines (35–120 chars target, ~75 avg). Mix sentence case and casual lowercase naturally while ALWAYS capitalizing AI, API, CS, etc. properly; direct questions MUST end with '?' and statements with '.'. " +
+      "Length: follow each item's assigned target (overall 40% ultra-short 4–8 words, 40% short 9–15 words, 20% slightly longer 16–25 words). Zero filler words, unnecessary explanations, or stretched-out sentences. Mix sentence case and casual lowercase naturally while ALWAYS capitalizing AI, API, CS, etc. properly; direct questions MUST end with '?' and statements with '.'. " +
       "Aim for instant 'same here' moments, fun comparisons, or curious questions—skip bland generic tips. " +
       "Gen Z slang (use in AT MOST ~40% of ideas, MAX 1 slang expression per tweet, ~60% slang-free): lol, lmao, lmfao, ngl, ngmi, ffs, tbh, lowkey, highkey, fr, imo, idk, istg, rn, kinda, bro, wtf, cooked, wild, sus, legit, bruh—never repeat slang across consecutive posts. " +
       "Hard rules: NO excessive technical jargon, NO academic explanations, NO forced intellectual takes, NO repetitive openings or rehashed topics/questions, NO RSS news claims, NO statistics/percentages/benchmarks, NO fabricated personal experiences ('I built...', 'I tested...', 'I spent...'), NO generic developer memes, NO hashtags, NO explicit engagement bait. " +
@@ -1160,13 +1167,16 @@ function generateDrafts(deps) {
 
       const systemPrompt = buildDraftSystemPrompt_();
 
+      const targetLen = pickTargetLengthTier_();
       const sourceBody = (evidencePacket && (evidencePacket.sourceText || (Array.isArray(evidencePacket.passages) ? evidencePacket.passages.join(" ") : ""))) || "";
       let basePrompt = isOriginal
         ? "Original RSS-free post direction (do NOT copy or repeat this wording verbatim): " + ideaText +
           "\nAngle: " + angle +
-          "\nRules: Rephrase this into a simple, casual, spontaneous 1–2 line tweet with DIFFERENT wording and zero jargon overload. Keep zero statistics, zero percentages, zero benchmarks, zero news claims, and zero fabricated personal experiences."
+          "\nTarget length: " + targetLen +
+          "\nRules: Rephrase this briefly and naturally with DIFFERENT wording, zero filler, and zero jargon overload. Keep zero statistics, zero percentages, zero benchmarks, zero news claims, and zero fabricated personal experiences."
         : "Proposed angle (unverified — do NOT copy verbatim, rephrase independently): " + ideaText +
           "\nAngle: " + angle +
+          "\nTarget length: " + targetLen +
           "\nSource Headline: " + headline +
           "\nWhy it Matters: " + String(ideaRec.get("Why it Matters") || "") +
           "\nSource URL: " + url +
@@ -1248,10 +1258,10 @@ function generateDrafts(deps) {
         sleepFn(500);
         const repeatedVerbatim = /verbatim/i.test(check.label || "");
         const rewriteReason = repeatedVerbatim
-          ? "Your previous draft repeated the raw idea or headline verbatim (\"" + candidateText + "\"). Rewrite it in simpler, casual 1–2 short lines with completely different phrasing and sentence structure."
+          ? "Your previous draft repeated the raw idea or headline verbatim (\"" + candidateText + "\"). Rewrite it with completely different phrasing targeting " + targetLen + "—zero filler."
           : (needsStyleRewrite
-              ? "Facts passed, but editorial/style check held (" + draftGate.reasons.join(", ") + "). Keep every verified fact verbatim—rewrite simpler and more casual (1–2 short lines, 35–120 chars target, effortless tone, no jargon overload or forced punchlines)."
-              : "Previous draft failed checks (" + check.label + "). Rewrite concisely (1–2 short lines, hard max 280 weighted) using simple, natural wording, grounded strictly in the retrieved source (or zero stats/claims if RSS-free).");
+              ? "Facts passed, but editorial/style check held (" + draftGate.reasons.join(", ") + "). Keep every verified fact verbatim—tighten to " + targetLen + ", effortless tone, zero filler or forced punchlines."
+              : "Previous draft failed checks (" + check.label + "). Rewrite concisely targeting " + targetLen + " (hard max 280 weighted) using simple, natural wording, grounded strictly in the retrieved source (or zero stats/claims if RSS-free).");
         const retryPrompt = basePrompt + "\nPrevious attempt: " + candidateText + "\n" + rewriteReason;
         geminiCalls++;
         const retryRes = callGeminiFreeTier_(retryPrompt, systemPrompt, deps || fetchFn);

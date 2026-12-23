@@ -127,7 +127,8 @@ function runAllTests() {
   assert("Hashtag draft blocked", !validateSatyamaxxingDraft_("New Linux kernel bug found #cybersecurity").valid);
   assert("Hype filler draft blocked", !validateSatyamaxxingDraft_("This is a total game-changer for inference engineers.").valid);
   assert("Newsletter cliche filler blocked", !validateSatyamaxxingDraft_("CI/CD remains the soft underbelly with a brutal blast radius for infra teams.").valid);
-  assert("Too-short draft (<30 chars) blocked", !validateSatyamaxxingDraft_("Interesting bug.").valid);
+  assert("Too-short draft (<10 chars) blocked", !validateSatyamaxxingDraft_("hi.").valid);
+  assert("Ultra-short 4-word post allowed", validateSatyamaxxingDraft_("Clean UI wins.").valid);
   assert("Over 280 chars blocked", !validateSatyamaxxingDraft_("a".repeat(281)).valid);
   assert(
     "Verbatim headline copy blocked",
