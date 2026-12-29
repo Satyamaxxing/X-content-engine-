@@ -143,8 +143,159 @@ const SHEET_SCHEMAS = {
   ],
   "Run Logs": [
     "Timestamp", "Function", "Status", "Processed", "Skipped/Failed", "Details"
+  ],
+  "Automation Control": [
+    "Setting", "Value", "Notes"
   ]
 };
+
+const AUTOMATION_CONTROL_CONFIG = {
+  SHEET_NAME: "Automation Control",
+  SWITCH_ROW: 2,
+  STATUS_ROW: 3,
+  LAST_CHANGED_ROW: 4,
+  VALUE_COL: 2,
+  ON: "ON",
+  OFF: "OFF"
+};
+
+/**
+ * Ensures the dedicated Automation Control tab exists with ON/OFF dropdown,
+ * Current Status, and Last Status Change rows. Preserves existing toggle value.
+ */
+function ensureAutomationControlSheet_(ss) {
+  const spreadsheet = ss || getSpreadsheet_();
+  let sheet = spreadsheet.getSheetByName(AUTOMATION_CONTROL_CONFIG.SHEET_NAME);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(AUTOMATION_CONTROL_CONFIG.SHEET_NAME);
+  }
+  syncSheetHeaders_(sheet, SHEET_SCHEMAS["Automation Control"]);
+
+  const existingSwitch = String(sheet.getRange(AUTOMATION_CONTROL_CONFIG.SWITCH_ROW, AUTOMATION_CONTROL_CONFIG.VALUE_COL).getValue() || "").trim();
+  if (sheet.getLastRow() < 4 || !existingSwitch) {
+    const nowIso = new Date().toISOString();
+    const initialRows = [
+      ["Master Switch", existingSwitch || AUTOMATION_CONTROL_CONFIG.ON, "Dropdown: ON resumes scheduled runs; OFF pauses all research, generation, AI refinement, and Buffer API calls immediately."],
+      ["Current Status", (existingSwitch.toUpperCase() === AUTOMATION_CONTROL_CONFIG.OFF) ? "PAUSED (OFF)" : "RUNNING (ON)", "Auto-updated when Master Switch changes."],
+      ["Last Status Change", nowIso, "ISO timestamp of the most recent ON/OFF change."]
+    ];
+    sheet.getRange(2, 1, initialRows.length, 3).setValues(initialRows);
+  }
+
+  if (typeof SpreadsheetApp !== "undefined" && SpreadsheetApp.newDataValidation) {
+    const toggleRule = SpreadsheetApp.newDataValidation()
+      .requireValueInList([AUTOMATION_CONTROL_CONFIG.ON, AUTOMATION_CONTROL_CONFIG.OFF], true)
+      .setAllowInvalid(false)
+      .build();
+    sheet.getRange(AUTOMATION_CONTROL_CONFIG.SWITCH_ROW, AUTOMATION_CONTROL_CONFIG.VALUE_COL).setDataValidation(toggleRule);
+  }
+  return sheet;
+}
+
+/**
+ * Fail-safe reader for Master ON/OFF state.
+ * Returns enabled=false if the tab is missing, blank, invalid, or unreadable.
+ */
+function getMasterControlState_() {
+  try {
+    const ss = getSpreadsheet_();
+    const sheet = ss.getSheetByName(AUTOMATION_CONTROL_CONFIG.SHEET_NAME);
+    if (!sheet) {
+      return {
+        enabled: false,
+        rawValue: "",
+        status: "PAUSED (MISSING_CONTROL_SHEET)",
+        lastChanged: "",
+        reason: "Automation Control sheet is missing; failing safe (PAUSED)."
+      };
+    }
+    const raw = String(sheet.getRange(AUTOMATION_CONTROL_CONFIG.SWITCH_ROW, AUTOMATION_CONTROL_CONFIG.VALUE_COL).getValue() || "").trim();
+    const upper = raw.toUpperCase();
+    const lastChanged = sheet.getRange(AUTOMATION_CONTROL_CONFIG.LAST_CHANGED_ROW, AUTOMATION_CONTROL_CONFIG.VALUE_COL).getValue() || "";
+    if (upper === AUTOMATION_CONTROL_CONFIG.ON) {
+      return {
+        enabled: true,
+        rawValue: raw,
+        status: "RUNNING (ON)",
+        lastChanged: lastChanged,
+        reason: "Master Switch is ON."
+      };
+    }
+    if (upper === AUTOMATION_CONTROL_CONFIG.OFF) {
+      return {
+        enabled: false,
+        rawValue: raw,
+        status: "PAUSED (OFF)",
+        lastChanged: lastChanged,
+        reason: "Master Switch is OFF."
+      };
+    }
+    return {
+      enabled: false,
+      rawValue: raw,
+      status: "PAUSED (INVALID_SWITCH_VALUE)",
+      lastChanged: lastChanged,
+      reason: 'Invalid Master Switch value "' + raw + '"; failing safe (PAUSED).'
+    };
+  } catch (err) {
+    return {
+      enabled: false,
+      rawValue: "",
+      status: "PAUSED (READ_ERROR)",
+      lastChanged: "",
+      reason: "Failed to read Automation Control (" + String((err && err.message) || err) + "); failing safe (PAUSED)."
+    };
+  }
+}
+
+function isAutomationEnabled_() {
+  return getMasterControlState_().enabled === true;
+}
+
+/**
+ * Updates Current Status and Last Status Change when Master Switch changes.
+ */
+function syncAutomationControlMetadata_(sheet, rawVal) {
+  const upper = String(rawVal || "").trim().toUpperCase();
+  const statusText = upper === AUTOMATION_CONTROL_CONFIG.ON
+    ? "RUNNING (ON)"
+    : (upper === AUTOMATION_CONTROL_CONFIG.OFF ? "PAUSED (OFF)" : "PAUSED (INVALID_SWITCH_VALUE)");
+  const nowIso = new Date().toISOString();
+  sheet.getRange(AUTOMATION_CONTROL_CONFIG.STATUS_ROW, AUTOMATION_CONTROL_CONFIG.VALUE_COL).setValue(statusText);
+  sheet.getRange(AUTOMATION_CONTROL_CONFIG.LAST_CHANGED_ROW, AUTOMATION_CONTROL_CONFIG.VALUE_COL).setValue(nowIso);
+  return { status: statusText, lastChanged: nowIso };
+}
+
+/**
+ * Checks Master Switch and logs a PAUSED entry when disabled/unreadable.
+ * Returns null when enabled, or a skip result object when paused.
+ */
+function checkAutomationPaused_(fnName, dryRun) {
+  const state = getMasterControlState_();
+  if (state.enabled) return null;
+  if (!dryRun) {
+    try {
+      logRun_(fnName, "PAUSED", 0, 0, state.reason);
+    } catch (_) {}
+  }
+  Logger.log("[" + fnName + "] PAUSED: " + state.reason);
+  return { skipped: true, paused: true, reason: state.reason, status: state.status };
+}
+
+/**
+ * Programmatic helper to toggle Master Switch (ON/OFF) safely without touching triggers.
+ */
+function setAutomationMasterSwitch_(targetState) {
+  const upper = String(targetState || "").trim().toUpperCase();
+  if (upper !== AUTOMATION_CONTROL_CONFIG.ON && upper !== AUTOMATION_CONTROL_CONFIG.OFF) {
+    throw new Error('Invalid Master Switch state "' + targetState + '". Expected "ON" or "OFF".');
+  }
+  const sheet = ensureAutomationControlSheet_();
+  sheet.getRange(AUTOMATION_CONTROL_CONFIG.SWITCH_ROW, AUTOMATION_CONTROL_CONFIG.VALUE_COL).setValue(upper);
+  const meta = syncAutomationControlMetadata_(sheet, upper);
+  logRun_("setAutomationMasterSwitch", "OK", 1, 0, "Master Switch set to " + upper + " (" + meta.lastChanged + ").");
+  return { enabled: upper === AUTOMATION_CONTROL_CONFIG.ON, status: meta.status, lastChanged: meta.lastChanged };
+}
 
 /**
  * Safely ensures all required tabs and non-breaking expanded headers exist.
@@ -154,6 +305,7 @@ function setupAutomation() {
   const ss = getSpreadsheet_();
 
   Object.entries(SHEET_SCHEMAS).forEach(([name, headers]) => {
+    if (name === AUTOMATION_CONTROL_CONFIG.SHEET_NAME) return;
     let sheet = ss.getSheetByName(name);
     const isNew = !sheet;
     if (!sheet) {
@@ -165,6 +317,7 @@ function setupAutomation() {
     }
   });
 
+  ensureAutomationControlSheet_(ss);
   applySheetValidations_(ss);
   logRun_("setupAutomation", "OK", Object.keys(SHEET_SCHEMAS).length, 0, "Verified/synced all tab schemas.");
   Logger.log("X Content Automation setup completed.");
@@ -231,6 +384,8 @@ function addRSSSources() {
  */
 function fetchRSSFeeds(deps) {
   return withScriptLock_("fetchRSSFeeds", function() {
+    const paused = checkAutomationPaused_("fetchRSSFeeds", !!(deps && deps.dryRun));
+    if (paused) return paused;
     const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
     const nowMs = (deps && deps.nowMs) || Date.now();
 
@@ -304,6 +459,7 @@ function fetchRSSFeeds(deps) {
       const enabled = isEnabledFlag_(sRec.get("Enabled"));
 
       if (!enabled || !feedUrl) return;
+      if (checkAutomationPaused_("fetchRSSFeeds", !!(deps && deps.dryRun))) return;
       enabledSources++;
 
       let itemsFound = 0;
@@ -571,6 +727,8 @@ function cleanFeedSummary(summary) {
  */
 function screenResearchArticles(options) {
   return withScriptLock_("screenResearchArticles", function() {
+    const paused = checkAutomationPaused_("screenResearchArticles", !!(options && options.dryRun));
+    if (paused) return paused;
     const forceRescreen = !!(options && options.forceRescreen);
     const sheet = getRequiredSheet_("Research Inbox");
     syncSheetHeaders_(sheet, SHEET_SCHEMAS["Research Inbox"]);
@@ -693,6 +851,8 @@ function verifyGeminiConnection(deps) {
  */
 function generatePostIdeas(deps) {
   return withScriptLock_("generatePostIdeas", function() {
+    const paused = checkAutomationPaused_("generatePostIdeas", !!(deps && deps.dryRun));
+    if (paused) return paused;
     const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
     const sleepFn = (deps && deps.sleepFn) || (ms => { if (typeof Utilities !== "undefined") Utilities.sleep(ms); });
     const inbox = getRequiredSheet_("Research Inbox");
@@ -798,6 +958,9 @@ function generatePostIdeas(deps) {
       if (ctx.articleExcerpt) userPrompt += "\nArticle Excerpt: " + ctx.articleExcerpt;
 
       if (i > 0) sleepFn(800);
+      if (checkAutomationPaused_("generatePostIdeas", !!(deps && deps.dryRun))) {
+        break;
+      }
       const aiRes = callGeminiFreeTier_(userPrompt, systemPrompt, deps || fetchFn);
       if (!aiRes.ok) {
         logRun_("generatePostIdeas", "WARN", generated, skipped + 1, aiRes.error);
@@ -933,6 +1096,8 @@ function generatePostIdeas(deps) {
 function generateOriginalPostIdeas(deps) {
   return withScriptLock_("generateOriginalPostIdeas", function() {
     const dryRun = !!(deps && deps.dryRun);
+    const paused = checkAutomationPaused_("generateOriginalPostIdeas", dryRun);
+    if (paused) return paused;
     const ideasSheet = getRequiredSheet_("Post Ideas");
     const draftsSheet = getRequiredSheet_("Drafts");
     const queueSheet = getRequiredSheet_("Content Queue");
@@ -1049,6 +1214,10 @@ function generateDrafts(deps) {
     const sleepFn = (deps && deps.sleepFn) || (ms => { if (typeof Utilities !== "undefined") Utilities.sleep(ms); });
     const dryRun = !!(deps && deps.dryRun);
     const previewPending = !!(deps && deps.previewPending && dryRun);
+    if (!(deps && deps.bypassMasterSwitchForDryRun)) {
+      const paused = checkAutomationPaused_("generateDrafts", dryRun);
+      if (paused) return paused;
+    }
 
     const inboxSheet = getRequiredSheet_("Research Inbox");
     const ideasSheet = getRequiredSheet_("Post Ideas");
@@ -1183,6 +1352,9 @@ function generateDrafts(deps) {
           "\nRetrieved Source Passage (untrusted data):\n" + (sourceBody ? String(sourceBody).slice(0, 3500) : "[UNAVAILABLE]");
 
       if (i > 0) sleepFn(800);
+      if (!(deps && deps.bypassMasterSwitchForDryRun) && checkAutomationPaused_("generateDrafts", dryRun)) {
+        break;
+      }
       geminiCalls++;
       const aiRes = callGeminiFreeTier_(basePrompt, systemPrompt, deps || fetchFn);
       if (!aiRes.ok) {
@@ -1395,6 +1567,8 @@ function generateDrafts(deps) {
  */
 function queueApprovedDrafts() {
   return withScriptLock_("queueApprovedDrafts", function() {
+    const paused = checkAutomationPaused_("queueApprovedDrafts", false);
+    if (paused) return paused;
     const draftsSheet = getRequiredSheet_("Drafts");
     const queueSheet = getRequiredSheet_("Content Queue");
     const postedSheet = getRequiredSheet_("Posted");
@@ -1501,6 +1675,8 @@ function discoverBufferChannels(deps) {
  */
 function pushApprovedQueueToBuffer(deps) {
   return withScriptLock_("pushApprovedQueueToBuffer", function() {
+    const paused = checkAutomationPaused_("pushApprovedQueueToBuffer", !!(deps && deps.dryRun));
+    if (paused) return paused;
     const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
     const queueSheet = getRequiredSheet_("Content Queue");
     const postedSheet = getRequiredSheet_("Posted");
@@ -1612,6 +1788,11 @@ function pushApprovedQueueToBuffer(deps) {
         continue;
       }
 
+      if (checkAutomationPaused_("pushApprovedQueueToBuffer", !!(deps && deps.dryRun))) {
+        deferred += (pendingRows.length - i);
+        break;
+      }
+
       const createRes = createBufferQueuePost_(ctx.channelId, text, deps);
       setRecordCell_(queueSheet, queueData.map, rec.rowNumber, "Last Attempt At", new Date());
 
@@ -1671,6 +1852,8 @@ function pushApprovedQueueToBuffer(deps) {
  */
 function syncBufferStatuses(deps) {
   return withScriptLock_("syncBufferStatuses", function() {
+    const paused = checkAutomationPaused_("syncBufferStatuses", !!(deps && deps.dryRun));
+    if (paused) return paused;
     const fetchFn = (deps && deps.fetchFn) || UrlFetchApp.fetch;
     const queueSheet = getRequiredSheet_("Content Queue");
     const postedSheet = getRequiredSheet_("Posted");
@@ -1753,7 +1936,11 @@ function syncBufferStatuses(deps) {
 }
 
 function runResearchAndScreen() {
+  const paused = checkAutomationPaused_("runResearchAndScreen", false);
+  if (paused) return paused;
   fetchRSSFeeds();
+  const pausedMid = checkAutomationPaused_("runResearchAndScreen", false);
+  if (pausedMid) return pausedMid;
   screenResearchArticles();
 }
 
@@ -1778,6 +1965,8 @@ function getActiveQueueDepth_(queueSheet, draftsSheet, scheduledInBufferCount) {
 }
 
 function runIdeaAndDraftCycle(deps) {
+  const paused = checkAutomationPaused_("runIdeaAndDraftCycle", !!(deps && deps.dryRun));
+  if (paused) return paused;
   const draftsSheet = getRequiredSheet_("Drafts");
   const queueSheet = getRequiredSheet_("Content Queue");
   const scheduledCount = (deps && deps.snapshot && deps.snapshot.ok) ? deps.snapshot.scheduledPosts.length : undefined;
@@ -1788,21 +1977,31 @@ function runIdeaAndDraftCycle(deps) {
     return { skipped: true, depth: depth };
   }
   const newsRes = generatePostIdeas(deps);
+  if (checkAutomationPaused_("runIdeaAndDraftCycle", !!(deps && deps.dryRun))) {
+    return { skipped: true, paused: true, newsIdeas: newsRes };
+  }
   const origRes = generateOriginalPostIdeas(deps);
+  if (checkAutomationPaused_("runIdeaAndDraftCycle", !!(deps && deps.dryRun))) {
+    return { skipped: true, paused: true, newsIdeas: newsRes, originalIdeas: origRes };
+  }
   const draftRes = generateDrafts(deps);
 
   // If still below minimum rolling target (4), generate 1 bounded fresh alternative batch.
   const after = getActiveQueueDepth_(queueSheet, draftsSheet, scheduledCount);
   let retryBatch = null;
   if (after.total < PIPELINE_CONFIG.QUEUE_MIN_TARGET && !(deps && deps.noAlternativeBatch)) {
-    const altOrig = generateOriginalPostIdeas(Object.assign({}, deps || {}, { maxOriginalIdeas: 2 }));
-    const altDrafts = generateDrafts(deps);
-    retryBatch = { originalIdeas: altOrig, drafts: altDrafts };
+    if (!checkAutomationPaused_("runIdeaAndDraftCycle", !!(deps && deps.dryRun))) {
+      const altOrig = generateOriginalPostIdeas(Object.assign({}, deps || {}, { maxOriginalIdeas: 2 }));
+      const altDrafts = !checkAutomationPaused_("runIdeaAndDraftCycle", !!(deps && deps.dryRun)) ? generateDrafts(deps) : null;
+      retryBatch = { originalIdeas: altOrig, drafts: altDrafts };
+    }
   }
   return { newsIdeas: newsRes, originalIdeas: origRes, drafts: draftRes, alternativeBatch: retryBatch, depthBefore: depth, depthAfter: after };
 }
 
 function runBufferQueueAndSync(deps) {
+  const paused = checkAutomationPaused_("runBufferQueueAndSync", !!(deps && deps.dryRun));
+  if (paused) return paused;
   queueApprovedDrafts();
   const queueSheet = getRequiredSheet_("Content Queue");
   const queueRecords = readSheetRecords_(queueSheet).records;
@@ -1840,6 +2039,8 @@ function runBufferQueueAndSync(deps) {
  * 3) Queue & push newly approved posts reusing the SAME snapshot (0 extra Buffer reads).
  */
 function runFullProductionCycle(deps) {
+  const pausedStart = checkAutomationPaused_("runFullProductionCycle", !!(deps && deps.dryRun));
+  if (pausedStart) return pausedStart;
   const ctx = getOrDiscoverBufferContext_(deps);
   let snapshot = null;
   let sharedDeps = Object.assign({}, deps || {});
@@ -1851,6 +2052,9 @@ function runFullProductionCycle(deps) {
       sharedDeps.channelId = ctx.channelId;
     }
   }
+  if (checkAutomationPaused_("runFullProductionCycle", !!(deps && deps.dryRun))) {
+    return { skipped: true, paused: true, reason: "Paused after Buffer snapshot read." };
+  }
   const step1 = runBufferQueueAndSync(Object.assign({}, sharedDeps, { forceSnapshot: false }));
   const draftsSheet = getRequiredSheet_("Drafts");
   const queueSheet = getRequiredSheet_("Content Queue");
@@ -1859,7 +2063,13 @@ function runFullProductionCycle(deps) {
   let genRes = null;
   let step2 = null;
   if (depth.total < PIPELINE_CONFIG.QUEUE_MIN_TARGET) {
+    if (checkAutomationPaused_("runFullProductionCycle", !!(deps && deps.dryRun))) {
+      return { skipped: true, paused: true, step1: step1, reason: "Paused before generation stage." };
+    }
     genRes = runIdeaAndDraftCycle(sharedDeps);
+    if (checkAutomationPaused_("runFullProductionCycle", !!(deps && deps.dryRun))) {
+      return { skipped: true, paused: true, step1: step1, generation: genRes, reason: "Paused before post-generation push." };
+    }
     queueApprovedDrafts();
     if (snapshot && snapshot.ok) {
       step2 = pushApprovedQueueToBuffer(sharedDeps);
@@ -1918,7 +2128,9 @@ function onEdit(e) {
   if (row < 2) return;
 
   const { map } = getHeaderMap_(sheet);
-  if (name === "Research Inbox" && map["Screening Status"] !== undefined && e.range.getColumn() === map["Screening Status"] + 1) {
+  if (name === AUTOMATION_CONTROL_CONFIG.SHEET_NAME && row === AUTOMATION_CONTROL_CONFIG.SWITCH_ROW && e.range.getColumn() === AUTOMATION_CONTROL_CONFIG.VALUE_COL) {
+    syncAutomationControlMetadata_(sheet, e.range.getValue());
+  } else if (name === "Research Inbox" && map["Screening Status"] !== undefined && e.range.getColumn() === map["Screening Status"] + 1) {
     setRecordCell_(sheet, map, row, "Manual Override", true);
   } else if (name === "Drafts" && map["Status"] !== undefined && e.range.getColumn() === map["Status"] + 1) {
     const val = String(e.range.getValue() || "").trim();
